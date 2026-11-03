@@ -100,7 +100,8 @@ class FileAdapter(
             // Μέσα στην onBindViewHolder του FileAdapter.kt
             // Λογική εικονιδίων για εικόνες/βίντεο
             if (!fileModel.path.startsWith("ftp://") &&
-                extension in listOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "mp4", "mkv", "mov")) {
+                extension in listOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "mp4", "mkv", "mov")
+            ) {
 
                 Glide.with(holder.icon.context)
                     .asBitmap()
@@ -112,19 +113,27 @@ class FileAdapter(
 
                     .override(120, 120) // Σταθερό μέγεθος για να "κουμπώνει" στο cache
                     .centerCrop()
-                    .transition(com.bumptech.glide.load.resource.bitmap.BitmapTransitionOptions.withCrossFade(150))
+                    .transition(
+                        com.bumptech.glide.load.resource.bitmap.BitmapTransitionOptions.withCrossFade(
+                            150
+                        )
+                    )
                     .placeholder(R.drawable.ic_image_placeholder)
                     .thumbnail(0.1f) // Φορτώνει πρώτα το 10% της ανάλυσης
                     .into(holder.icon)
             } else {
                 when (extension) {
-                    "txt", "log", "java", "py", "xml", "json", "html", "css", "js", "ini", "conf" -> holder.icon.setImageResource(R.drawable.text_ad_24px)
+                    "txt", "log", "java", "py", "xml", "json", "html", "css", "js", "ini", "conf" -> holder.icon.setImageResource(
+                        R.drawable.text_ad_24px
+                    )
+
                     "zip", "rar", "7z" -> holder.icon.setImageResource(R.drawable.folder_zip_24px)
-                    "mp4", "mkv", "avi","3gp", "webm" -> holder.icon.setImageResource(R.drawable.video_camera_back_24px)
+                    "mp4", "mkv", "avi", "3gp", "webm" -> holder.icon.setImageResource(R.drawable.video_camera_back_24px)
                     "mp3", "aac", "wav", "m4a" -> holder.icon.setImageResource(R.drawable.music_note_2_24px)
                     "apk" -> {
                         ApkIconLoader.load(holder.icon.context, fileModel.path, holder.icon)
                     }
+
                     "pdf" -> {
                         val bitmap = getPdfThumbnail(holder.icon.context, file)
                         if (bitmap != null) {
@@ -150,13 +159,20 @@ class FileAdapter(
         }
 
         // 4. Click Listeners - ΜΟΝΟ ΑΥΤΑ ΤΑ ΔΥΟ ΧΡΕΙΑΖΟΝΤΑΙ
+// 4. Click Listeners
         holder.itemView.setOnLongClickListener {
+            // Το Long Click παραμένει αποκλειστικά για μεμονωμένες ενέργειες (μετονομασία κλπ.)
             onItemLongClick(fileModel)
             true
         }
 
         holder.itemView.setOnClickListener {
-            onItemClick(fileModel)
+            if (isInSelectionMode) {
+                fileModel.isSelected = !fileModel.isSelected
+                notifyItemChanged(holder.bindingAdapterPosition) // Ενημερώνει μόνο αυτή τη γραμμή
+            } else {
+                onItemClick(fileModel)
+            }
         }
     }
 

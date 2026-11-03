@@ -186,7 +186,7 @@ class NetworkClientActivity : AppCompatActivity() {
                 if (isIpReachable(testIp)) {
                     withContext(Dispatchers.Main) {
                         scanResults.add(testIp)
-                        scanAdapter.notifyItemInserted(scanResults.size - 1)
+                        scanAdapter.notifyDataSetChanged() // <-- ΔΙΟΡΘΩΣΗ ΕΔΩ
                     }
                 }
             }
@@ -199,7 +199,31 @@ class NetworkClientActivity : AppCompatActivity() {
     }
 
     private fun getNetworkPrefix(): String {
-        // TODO: Κανονικά εδώ παίρνουμε την IP του κινητού και αφαιρούμε το τελευταίο ψηφίο
+        try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val networkInterface = interfaces.nextElement()
+                val addresses = networkInterface.inetAddresses
+                while (addresses.hasMoreElements()) {
+                    val address = addresses.nextElement()
+                    // Ψάχνουμε για IPv4 διεύθυνση που δεν είναι localhost
+                    if (!address.isLoopbackAddress && address is java.net.Inet4Address) {
+                        val ip = address.hostAddress ?: continue
+                        // Αν η IP είναι της μορφής 192.168.x.x ή 10.x.x.x κλπ.
+                        val parts = ip.split(".")
+                        if (parts.size == 4) {
+                            // Παίρνουμε τα 3 πρώτα κομμάτια (π.χ. "192.168.10")
+                            val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
+                            Log.d("NETWORK_SCAN", "Εντοπίστηκε τοπική IP: $ip, Υποδίκτυο σάρωσης: $prefix")
+                            return prefix
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        // Fallback σε περίπτωση που αποτύχει
         return "192.168.1"
     }
 
@@ -294,12 +318,19 @@ class NetworkClientActivity : AppCompatActivity() {
     }
 
     private fun connectToSMB(host: String, user: String, pass: String, port: Int) {
-        val cleanHost = host.trim()
+        // ΚΑΘΑΡΙΣΜΟΣ HOST: Αν είναι της μορφής "Name (192.168.10.51)", κρατάμε μόνο την IP μέσα στις παρενθέσεις
+        var cleanHost = host.trim()
+        if (cleanHost.contains("(") && cleanHost.contains(")")) {
+            cleanHost = cleanHost.substringAfter("(").substringBefore(")").trim()
+        }
+
+        Log.d("SMB_DEBUG", "=== START connectToSMB ===")
+        Log.d("SMB_DEBUG", "Host (Cleaned): $cleanHost, Port: $port, User: $user")
 
         // --- ΑΠΟΘΗΚΕΥΣΗ ΤΕΛΕΥΤΑΙΑΣ ΣΥΝΔΕΣΗΣ ΓΙΑ ΤΟ UI ---
         val prefs = getSharedPreferences("network_prefs", Context.MODE_PRIVATE)
         prefs.edit().apply {
-            putString("smb_last_host", host)
+            putString("smb_last_host", cleanHost) // Αποθηκεύουμε την καθαρή IP
             putString("smb_last_user", user)
             putString("smb_last_pass", pass)
             putString("smb_last_port", port.toString())
@@ -308,29 +339,150 @@ class NetworkClientActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch(Dispatchers.IO) {
-            val client = SMBClient()
             try {
-                client.connect(cleanHost, port).use { connection ->
-                    val auth = AuthenticationContext(user, pass.toCharArray(), "")
-                    val session = connection.authenticate(auth)
+                Log.d("SMB_DEBUG", "Step 1: Σλλογή όλων των διαθέσιμων τοπικών IP (Router & Repeater subnets)")
+                val localAddresses = mutableListOf<java.net.InetAddress>()
+                try {
+                    val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+                    while (interfaces.hasMoreElements()) {
+                        val networkInterface = interfaces.nextElement()
+                        val addresses = networkInterface.inetAddresses
+                        while (addresses.hasMoreElements()) {
+                            val addr = addresses.nextElement()
+                            if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
+                                val hostAddr = addr.hostAddress ?: ""
+                                if (hostAddr.startsWith("192.168.") || hostAddr.startsWith("10.") || hostAddr.startsWith("172.")) {
+                                    localAddresses.add(addr)
+                                    Log.d("SMB_DEBUG", "Εντοπίστηκε τοπική IP: $hostAddr")
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e("SMB_DEBUG", "Σφάλμα ανεύρεσης τοπικών IP: ${e.message}")
+                }
 
-                    val commonShares = listOf("Storage", "Videos", "Music", "Update")
+                val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+
+                // Συνάρτηση έξυπνης σύνδεσης με αυτόματη αντιστοίχιση Subnet (192.168.1.x ή 192.168.10.x)
+                fun connectSocketWithRouting(socket: java.net.Socket, targetHost: String?, targetPort: Int) {
+                    if (targetHost == null) {
+                        socket.connect(java.net.InetSocketAddress(targetPort), 5000)
+                        return
+                    }
+
+                    // Εξάγουμε το subnet prefix του στόχου (π.χ. "192.168.1" ή "192.168.10")
+                    val targetPrefix = targetHost.substringBeforeLast(".")
+                    val matchingLocal = localAddresses.find { it.hostAddress?.startsWith(targetPrefix) == true } ?: localAddresses.firstOrNull()
+
+                    if (matchingLocal != null) {
+                        try {
+                            socket.bind(java.net.InetSocketAddress(matchingLocal, 0))
+                            Log.d("SMB_DEBUG", "Socket δεσμεύτηκε στην IP: ${matchingLocal.hostAddress} για στόχο $targetHost")
+                        } catch (e: Exception) {
+                            Log.e("SMB_DEBUG", "Αποτυχία bindSocket στην IP ${matchingLocal.hostAddress}: ${e.message}")
+                        }
+                    }
+
+                    // Δέσμευση απευθείας στο Android Network object (API 23+) αν ταιριάζει
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                        try {
+                            val networks = connectivityManager.allNetworks
+                            for (network in networks) {
+                                val lp = connectivityManager.getLinkProperties(network)
+                                val hasMatchingIp = lp?.linkAddresses?.any { it.address.hostAddress == matchingLocal?.hostAddress } == true
+                                if (hasMatchingIp) {
+                                    network.bindSocket(socket)
+                                    Log.d("SMB_DEBUG", "Socket bindSocket επιτυχές στο αντίστοιχo Network object!")
+                                    break
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.e("SMB_DEBUG", "Σφάλμα bindSocket σε Network object: ${e.message}")
+                        }
+                    }
+
+                    socket.connect(java.net.InetSocketAddress(targetHost, targetPort), 5000)
+                }
+
+                val customSocketFactory = object : javax.net.SocketFactory() {
+                    override fun createSocket(): java.net.Socket {
+                        return java.net.Socket()
+                    }
+
+                    override fun createSocket(host: String?, port: Int): java.net.Socket {
+                        val socket = java.net.Socket()
+                        connectSocketWithRouting(socket, host, port)
+                        return socket
+                    }
+
+                    override fun createSocket(host: String?, port: Int, localHost: java.net.InetAddress?, localPort: Int): java.net.Socket {
+                        val socket = java.net.Socket()
+                        if (localHost != null) socket.bind(java.net.InetSocketAddress(localHost, localPort))
+                        socket.connect(java.net.InetSocketAddress(host, port), 5000)
+                        return socket
+                    }
+
+                    override fun createSocket(address: java.net.InetAddress?, port: Int): java.net.Socket {
+                        val socket = java.net.Socket()
+                        connectSocketWithRouting(socket, address?.hostAddress, port)
+                        return socket
+                    }
+
+                    override fun createSocket(address: java.net.InetAddress?, port: Int, localAddress: java.net.InetAddress?, localPort: Int): java.net.Socket {
+                        val socket = java.net.Socket()
+                        if (localAddress != null) socket.bind(java.net.InetSocketAddress(localAddress, localPort))
+                        socket.connect(java.net.InetSocketAddress(address, port), 5000)
+                        return socket
+                    }
+                }
+
+                Log.d("SMB_DEBUG", "Step 2: Δημιουργία SmbConfig με το δυναμικό SocketFactory")
+                val smbConfig = com.hierynomus.smbj.SmbConfig.builder()
+                    .withSocketFactory(customSocketFactory)
+                    .withTimeout(5000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .withSoTimeout(5000, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .build()
+
+                val client = SMBClient(smbConfig)
+
+                Log.d("SMB_DEBUG", "Step 3: Κλήση client.connect($cleanHost, $port)")
+                client.connect(cleanHost, port).use { connection ->
+                    Log.d("SMB_DEBUG", "Step 3 SUCCESS: Η SMB σύνδεση εγκαταστάθηκε.")
+
+                    val auth = if (user.isEmpty() && pass.isEmpty()) {
+                        Log.d("SMB_DEBUG", "Step 4: Χρήση Guest Authentication.")
+                        AuthenticationContext.guest()
+                    } else {
+                        Log.d("SMB_DEBUG", "Step 4: Χρήση User Authentication για τον χρήστη: $user")
+                        AuthenticationContext(user, pass.toCharArray(), "")
+                    }
+
+                    Log.d("SMB_DEBUG", "Step 5: Γίνεται authentication session...")
+                    val session = connection.authenticate(auth)
+                    Log.d("SMB_DEBUG", "Step 5 SUCCESS: Το session πιστοποιήθηκε.")
+
+                    val commonShares = listOf("Storage", "Videos", "Music", "Update", "shared", "Public", "media", "data", "share")
                     var connectedShare: DiskShare? = null
                     var foundName = ""
 
+                    Log.d("SMB_DEBUG", "Step 6: Έναρξη αναζήτησης κοινών shares...")
                     for (name in commonShares) {
                         try {
+                            Log.d("SMB_DEBUG", "Δοκιμή share: $name")
                             val share = session.connectShare(name) as DiskShare
                             connectedShare = share
                             foundName = name
+                            Log.d("SMB_DEBUG", "SUCCESS: Συνδέθηκε επιτυχώς στο share: $foundName")
                             break
-                        } catch (e: Exception) {
+                        } catch (shareEx: Exception) {
+                            Log.d("SMB_DEBUG", "Αποτυχία share $name: ${shareEx.message}")
                             continue
                         }
                     }
 
                     if (connectedShare != null) {
-                        // --- ΑΠΟΘΗΚΕΥΣΗ CREDENTIALS ---
+                        Log.d("SMB_DEBUG", "Step 7: Άνοιγμα NetworkFileActivity με share: $foundName")
                         val netPrefs = getSharedPreferences("network_settings", MODE_PRIVATE)
                         netPrefs.edit().apply {
                             putString("user_smb://$cleanHost", user)
@@ -349,23 +501,29 @@ class NetworkClientActivity : AppCompatActivity() {
                                 putExtra("PORT", port)
                             }
                             startActivity(intent)
-                            finish() // Κλείνει την οθόνη σύνδεσης αφού πέτυχε
+                            finish()
                         }
                     } else {
+                        Log.e("SMB_DEBUG", "Step 7 FAILED: Δεν βρέθηκε κανένα συμβατό Share.")
                         withContext(Dispatchers.Main) {
-                            hideLoading() // <--- ΕΜΦΑΝΙΣΗ ΟΘΟΝΗΣ (Αποτυχία εύρεσης share)
-                            Toast.makeText(this@NetworkClientActivity,
-                                "STATUS_BAD_NETWORK_NAME: Δεν βρέθηκε ο φάκελος Storage ή Videos",
-                                Toast.LENGTH_LONG).show()
+                            hideLoading()
+                            Toast.makeText(
+                                this@NetworkClientActivity,
+                                "Σφάλμα: Η σύνδεση έγινε αλλά δεν βρέθηκε συμβατό Share.",
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
                     }
                 }
             } catch (e: Exception) {
+                val fullTrace = Log.getStackTraceString(e)
+                Log.e("SMB_DEBUG", "=== SMB EXCEPTION CAUGHT ===")
+                Log.e("SMB_DEBUG", fullTrace)
+
                 withContext(Dispatchers.Main) {
-                    hideLoading() // <--- ΕΜΦΑΝΙΣΗ ΟΘΟΝΗΣ (Σφάλμα σύνδεσης)
-                    Toast.makeText(this@NetworkClientActivity, "Σφάλμα: ${e.message}", Toast.LENGTH_LONG).show()
-                    val progressBar = findViewById<ProgressBar>(R.id.scanProgress)
-                    startNetworkScan(progressBar)
+                    hideLoading()
+                    val errorMsg = e.localizedMessage ?: e.javaClass.simpleName
+                    Toast.makeText(this@NetworkClientActivity, "Σφάλμα SMB: $errorMsg", Toast.LENGTH_LONG).show()
                 }
             }
         }

@@ -2,6 +2,7 @@ package com.example.ft_file_manager
 
 import android.os.Bundle
 import android.os.Environment
+import android.util.Log
 import android.view.View
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -18,6 +19,12 @@ class FtpActivity : AppCompatActivity() {
     private val ftpClient = FTPClient()
     private var currentFtpPath = "/"
     private var ftpServer: org.apache.ftpserver.FtpServer? = null
+
+    // --- ΟΡΙΣΕ ΑΥΤΕΣ ΤΙΣ ΜΕΤΑΒΛΗΤΕΣ ΕΔΩ (ΣΤΟ CLASS LEVEL) ---
+    private var currentFtpFiles: List<FileModel> = listOf()
+    private lateinit var fileAdapter: FileAdapter
+    private var isMultiSelectMode = false
+    private val selectedFilesForBatch = mutableSetOf<FileModel>()
 
     private val filePickerLauncher = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -87,6 +94,50 @@ class FtpActivity : AppCompatActivity() {
             } else {
                 filePickerLauncher.launch("*/*")
             }
+        }
+
+// Σύνδεση των 3 νέων κουμπιών μαζικών ενεργειών
+        binding.btnBatchDelete.setOnClickListener {
+            executeBatchDelete()
+        }
+
+        binding.btnBatchCut.setOnClickListener {
+            prepareBatchCut()
+        }
+
+        binding.btnBatchCopy.setOnClickListener {
+            prepareBatchCopy()
+        }
+
+// Κουμπί Μαζικής Επιλογής (Ενιαίο και σωστό)
+        binding.btnMultiSelectToggle.setOnClickListener {
+            Log.d("MULTI_SELECT_DEBUG", "--- Multi-select button clicked ---")
+            Log.d("MULTI_SELECT_DEBUG", "Is fileAdapter initialized? ${::fileAdapter.isInitialized}")
+
+            if (!::fileAdapter.isInitialized) {
+                Log.e("MULTI_SELECT_DEBUG", "Abort: fileAdapter is NOT initialized yet!")
+                Toast.makeText(this, "Περιμένετε να φορτωθούν τα αρχεία πρώτα", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
+            isMultiSelectMode = !isMultiSelectMode
+            fileAdapter.isInSelectionMode = isMultiSelectMode
+
+            Log.d("MULTI_SELECT_DEBUG", "New isMultiSelectMode state: $isMultiSelectMode")
+
+            if (!isMultiSelectMode) {
+                // Αν κλείσαμε τη μαζική επιλογή, καθαρίζουμε τα τσεκαρίσματα και ΚΡΥΒΟΥΜΕ τα κουμπιά
+                currentFtpFiles.forEach { it.isSelected = false }
+                binding.batchActionsLayout.visibility = View.GONE
+                Toast.makeText(this, "Απενεργοποίηση μαζικής επιλογής", Toast.LENGTH_SHORT).show()
+            } else {
+                // Αν ανοίξαμε τη μαζική επιλογή, ΕΜΦΑΝΙΖΟΥΜΕ τα 3 κουμπιά ενέργειας
+                binding.batchActionsLayout.visibility = View.VISIBLE
+                Toast.makeText(this, "Λειτουργία μαζικής επιλογής ενεργή. Πατήστε τα αρχεία.", Toast.LENGTH_SHORT).show()
+            }
+
+            fileAdapter.notifyDataSetChanged()
+            updateActionButtonsVisibility()
         }
 
         // --- ΛΕΙΤΟΥΡΓΙΑ SERVER (Το δικό μου κινητό) ---
@@ -244,13 +295,11 @@ class FtpActivity : AppCompatActivity() {
 
                 if (ftpFiles != null) {
                     for (file in ftpFiles) {
-                        // Πάρε το όνομα (αν είναι κενό, δοκίμασε το rawString)
                         val fileName = file.name ?: file.rawListing?.substringAfterLast(" ") ?: continue
 
                         if (fileName != "." && fileName != "..") {
                             val isDir = file.isDirectory
 
-                            // Υπολογισμός μεγέθους
                             val sizeStr = if (isDir) {
                                 "--"
                             } else {
@@ -276,12 +325,16 @@ class FtpActivity : AppCompatActivity() {
                 fileList.sortWith(compareByDescending<FileModel> { it.isDirectory }.thenBy { it.name.lowercase() })
 
                 runOnUiThread {
-                    // --- ΚΑΛΟΥΜΕ ΚΑΙ ΕΔΩ ΓΙΑ ΝΑ ΜΗΝ ΧΑΝΕΤΑΙ ΤΟ ΚΟΥΜΠΙ ΣΕ ΦΑΚΕΛΟΥΣ ---
-                    updatePasteButtonVisibility()
+                    // 1. Ενημερώνουμε την κλάση-level λίστα για τις μαζικές ενέργειες
+                    currentFtpFiles = fileList
 
-                    binding.ftpRecyclerView.adapter = FileAdapter(
+                    updatePasteButtonVisibility()
+                    updateActionButtonsVisibility()
+
+                    // 2. Αρχικοποιούμε ΣΩΣΤΑ την global μεταβλητή fileAdapter
+                    fileAdapter = FileAdapter(
                         files = fileList,
-                        isInSelectionMode = false,
+                        isInSelectionMode = isMultiSelectMode, // Διατηρεί το mode αν ήταν ενεργό
                         onItemClick = { selectedFile ->
                             if (selectedFile.isDirectory) {
                                 loadFtpFiles(selectedFile.path)
@@ -300,13 +353,14 @@ class FtpActivity : AppCompatActivity() {
                             }
                         },
                         onItemLongClick = { selectedFile ->
-                            // === ΕΔΩ ΜΠΑΙΝΕΙ ΤΟ LONG CLICK ΠΟΥ ΑΝΟΙΓΕΙ ΤΟ ΜΕΝΟΥ ===
                             showFtpFileOptions(selectedFile)
                         },
                         onSelectionChanged = {
-                            // Τυχόν κώδικας για πολλαπλή επιλογή αν χρειαστεί
+                            // Ενέργειες όταν αλλάζει η επιλογή
                         }
                     )
+
+                    binding.ftpRecyclerView.adapter = fileAdapter
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -927,5 +981,218 @@ class FtpActivity : AppCompatActivity() {
                 }
             }
         }.start()
+    }
+
+    // Λήψη όλων των επιλεγμένων αρχείων
+    private fun getSelectedFiles(): List<FileModel> {
+        return currentFtpFiles.filter { it.isSelected }
+    }
+
+    // --- ΜΑΖΙΚΗ ΔΙΑΓΡΑΦΗ ---
+    private fun executeBatchDelete() {
+        val selectedFiles = currentFtpFiles.filter { it.isSelected }
+
+        // --- ΠΡΟΣΘΕΣΕ ΑΥΤΑ ΤΑ LOGS ΓΙΑ ΝΑ ΔΟΥΜΕ ΤΙ ΕΠΙΛΕΧΘΗΚΕ ---
+        android.util.Log.d("BATCH_DELETE", "Συνολικά επιλεγμένα αρχεία για διαγραφή: ${selectedFiles.size}")
+        selectedFiles.forEach {
+            android.util.Log.d("BATCH_DELETE", "Θα διαγραφεί το αρχείο: ${it.name} (Path: ${it.path})")
+        }
+
+        if (selectedFiles.isEmpty()) {
+            Toast.makeText(this, "Δεν έχετε επιλέξει αρχεία", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Μαζική Διαγραφή")
+            .setMessage("Θέλετε σίγουρα να διαγράψετε ${selectedFiles.size} αρχεία;")
+            .setPositiveButton("Ναι") { _, _ ->
+                val progressDialog = android.app.ProgressDialog(this).apply {
+                    setMessage("Μαζική διαγραφή σε εξέλιξη...")
+                    setCancelable(false)
+                    show()
+                }
+
+                Thread {
+                    var allSuccess = true
+                    try {
+                        ftpClient.controlEncoding = "UTF-8"
+
+                        selectedFiles.forEach { model ->
+                            android.util.Log.d("BATCH_DELETE", "Εκτέλεση deleteFile για: ${model.path}")
+
+                            // ΠΡΟΣΟΧΗ: Αν το αρχείο είναι φάκελος, ο Apache FTPClient θέλει removeDirectory!
+                            val success = if (model.isDirectory) {
+                                ftpClient.removeDirectory(model.path)
+                            } else {
+                                ftpClient.deleteFile(model.path)
+                            }
+
+                            android.util.Log.d("BATCH_DELETE", "Αποτέλεσμα διαγραφής για ${model.name}: $success")
+                            if (!success) {
+                                allSuccess = false
+                            }
+                        }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                        allSuccess = false
+                    }
+
+                    runOnUiThread {
+                        progressDialog.dismiss()
+                        isMultiSelectMode = false
+                        fileAdapter.isInSelectionMode = false
+
+                        if (allSuccess) {
+                            Toast.makeText(this, "Η μαζική διαγραφή ολοκληρώθηκε!", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this, "Κάποια αρχεία απέτυχαν να διαγραφούν.", Toast.LENGTH_LONG).show()
+                        }
+
+                        loadFtpFiles(currentFtpPath)
+                    }
+                }.start()
+            }
+            .setNegativeButton("Άκυρο", null)
+            .show()
+    }
+
+    // --- ΜΑΖΙΚΗ ΑΠΟΚΟΠΗ (Cut) ---
+    private fun prepareBatchCut() {
+        // 1. Παίρνουμε ΟΛΑ τα αρχεία που έχει τσεκάρει ο χρήστης
+        val selectedFiles = currentFtpFiles.filter { it.isSelected }
+
+        if (selectedFiles.isEmpty()) {
+            Toast.makeText(this, "Δεν έχετε επιλέξει αρχεία για αποκοπή", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Μαζική Αποκοπή")
+            .setMessage("Θέλετε να μεταφέρετε (download & delete) ${selectedFiles.size} αρχεία στη συσκευή σας;")
+            .setPositiveButton("Ναι") { _, _ ->
+
+                // Δημιουργία ProgressDialog για να δείχνουμε την πρόοδο
+                val progressDialog = android.app.ProgressDialog(this).apply {
+                    setMessage("Προετοιμασία λήψης...")
+                    setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL)
+                    isIndeterminate = false
+                    max = selectedFiles.size
+                    progress = 0
+                    setCancelable(false)
+                    show()
+                }
+
+                Thread {
+                    var successCount = 0
+                    var failCount = 0
+
+                    // Ορίζουμε τον τοπικό φάκελο λήψης (π.χ. στον φάκελο Download της συσκευής)
+                    val downloadDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+
+                    for ((index, fileModel) in selectedFiles.withIndex()) {
+                        try {
+                            runOnUiThread {
+                                progressDialog.setMessage("Λήψη: ${fileModel.name} (${index + 1}/${selectedFiles.size})")
+                            }
+
+                            // --- ΒΗΜΑ 1: Download του αρχείου τοπικά ---
+                            val localFile = java.io.File(downloadDir, fileModel.name)
+                            val outputStream = java.io.FileOutputStream(localFile)
+
+                            // Χρησιμοποιούμε τη μέθοδο ανάκτησης/λήψης του FTP client σου
+                            val downloaded = ftpClient.retrieveFile(fileModel.path, outputStream)
+                            outputStream.close()
+
+                            if (downloaded) {
+                                // --- ΒΗΜΑ 2: Αν πέτυχε το download, διαγράφουμε το αρχείο από τον FTP ---
+                                val deleted = if (fileModel.isDirectory) {
+                                    ftpClient.removeDirectory(fileModel.path)
+                                } else {
+                                    ftpClient.deleteFile(fileModel.path)
+                                }
+
+                                if (deleted) {
+                                    successCount++
+                                } else {
+                                    failCount++
+                                }
+                            } else {
+                                failCount++
+                            }
+
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                            failCount++
+                        }
+
+                        // Ενημέρωση προόδου στο UI
+                        runOnUiThread {
+                            progressDialog.progress = index + 1
+                        }
+                    }
+
+                    // Όταν τελειώσουν όλα, κλείνουμε το dialog και ενημερώνουμε τον χρήστη
+                    runOnUiThread {
+                        progressDialog.dismiss()
+
+                        // Κλείνουμε το multi-select mode και κρύβουμε τα κουμπιά
+                        isMultiSelectMode = false
+                        if (::fileAdapter.isInitialized) {
+                            fileAdapter.isInSelectionMode = false
+                        }
+                        binding.batchActionsLayout.visibility = View.GONE
+
+                        Toast.makeText(
+                            this,
+                            "Ολοκληρώθηκε! Επιτυχίες: $successCount, Αποτυχίες: $failCount",
+                            Toast.LENGTH_LONG
+                        ).show()
+
+                        // Επαναφόρτωση λίστας FTP για να φύγουν τα διαγραμμένα αρχεία
+                        loadFtpFiles(currentFtpPath)
+                    }
+                }.start()
+            }
+            .setNegativeButton("Άκυρο", null)
+            .show()
+    }
+
+    // --- ΜΑΖΙΚΗ ΑΝΤΙΓΡΑΦΗ (Copy) ---
+    private fun prepareBatchCopy() {
+        val selected = getSelectedFiles()
+        if (selected.isEmpty()) {
+            Toast.makeText(this, "Δεν έχετε επιλέξει αρχεία", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        TransferManager.filesToMove = selected
+        TransferManager.isCut = false // Αντιγραφή
+        TransferManager.sourceIsFtp = true
+        TransferManager.sourceIsSmb = false
+        TransferManager.sourceIsSftp = false
+
+        Toast.makeText(this, "${selected.size} αρχεία επιλέχθηκαν για αντιγραφή", Toast.LENGTH_SHORT).show()
+
+        isMultiSelectMode = false
+        fileAdapter.isInSelectionMode = false
+        currentFtpFiles.forEach { it.isSelected = false }
+        fileAdapter.notifyDataSetChanged()
+
+        updatePasteButtonVisibility()
+    }
+
+    private fun updateActionButtonsVisibility() {
+        // Εμφάνιση του κουμπιού μαζικής επιλογής μόνο αν η λίστα αρχείων δεν είναι άδεια
+        if (currentFtpFiles.isNotEmpty()) {
+            binding.btnMultiSelectToggle.visibility = View.VISIBLE
+        } else {
+            binding.btnMultiSelectToggle.visibility = View.GONE
+            // Αν αδειάσει η λίστα, κλείνουμε και το multi-select mode
+            if (isMultiSelectMode) {
+                isMultiSelectMode = false
+                fileAdapter.isInSelectionMode = false
+            }
+        }
     }
 }

@@ -184,18 +184,86 @@
         </LinearLayout>
     </ScrollView>
 
-    <!-- ΜΙΚΡΟ ΚΟΥΜΠΙ UPLOAD ΚΑΤΩ ΔΕΞΙΑ (Floating Action Button style) -->
-    <com.google.android.material.floatingactionbutton.FloatingActionButton
-        android:id="@+id/btnUpload"
+    <!-- ΟΡΙΖΟΝΤΙΟ CONTAINER ΓΙΑ ΤΑ ΚΟΥΜΠΙΑ ΚΑΤΩ ΔΕΞΙΑ -->
+    <!-- CONTAINER ΓΙΑ ΤΑ ΚΟΥΜΠΙΑ ΚΑΤΩ ΔΕΞΙΑ -->
+    <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|end"
         android:layout_margin="24dp"
-        android:contentDescription="Upload file"
-        android:src="@android:drawable/ic_menu_upload"
-        app:backgroundTint="#DD2C00"
-        app:tint="#FFFFFF"
-        app:fabSize="mini"
-        android:visibility="gone" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <!-- 1. Κουμπί Ενεργοποίησης/Απενεργοποίησης Μαζικής Επιλογής -->
+        <com.google.android.material.floatingactionbutton.FloatingActionButton
+            android:id="@+id/btnMultiSelectToggle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:contentDescription="Μαζική Επιλογή"
+            android:src="@drawable/sort_24px"
+            app:backgroundTint="#0091EA"
+            app:tint="#FFFFFF"
+            app:fabSize="mini"
+            android:visibility="visible" />
+
+        <!-- 2. CONTAINER ΜΑΖΙΚΩΝ ΕΝΕΡΓΕΙΩΝ -->
+        <LinearLayout
+            android:id="@+id/batchActionsLayout"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <!-- Μαζική Διαγραφή (Χρησιμοποιούμε άλλο διαθέσιμο ή τοic_menu_delete που είναι public) -->
+            <com.google.android.material.floatingactionbutton.FloatingActionButton
+                android:id="@+id/btnBatchDelete"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:contentDescription="Μαζική Διαγραφή"
+                android:src="@drawable/delete"
+                app:backgroundTint="#D32F2F"
+                app:tint="#FFFFFF"
+                app:fabSize="mini" />
+
+            <!-- Μαζική Αποκοπή (Cut) -->
+            <com.google.android.material.floatingactionbutton.FloatingActionButton
+                android:id="@+id/btnBatchCut"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:contentDescription="Μαζική Αποκοπή"
+                android:src="@drawable/content_cut_24px"
+                app:backgroundTint="#F57C00"
+                app:tint="#FFFFFF"
+                app:fabSize="mini" />
+
+            <!-- Μαζική Αντιγραφή (Copy) - Χρησιμοποιούμε άλλο εικονίδιο αντί για ic_menu_copy -->
+            <com.google.android.material.floatingactionbutton.FloatingActionButton
+                android:id="@+id/btnBatchCopy"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:contentDescription="Μαζική Αντιγραφή"
+                android:src="@drawable/copy_all"
+                app:backgroundTint="#388E3C"
+                app:tint="#FFFFFF"
+                app:fabSize="mini" />
+        </LinearLayout>
+
+        <!-- 3. Υπάρχον κουμπί Upload / Download (Πάστα) -->
+        <com.google.android.material.floatingactionbutton.FloatingActionButton
+            android:id="@+id/btnUpload"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:contentDescription="Upload/Paste"
+            android:src="@android:drawable/ic_menu_upload"
+            app:backgroundTint="#DD2C00"
+            app:tint="#FFFFFF"
+            app:fabSize="mini"
+            android:visibility="gone" />
+
+    </LinearLayout>
 
 </FrameLayout>
