@@ -487,30 +487,94 @@ class DashboardActivity : AppCompatActivity() {
     }
 
     private fun onLongClick(item: DashboardItem) {
-        // Επιτρέπουμε τη διαγραφή μόνο για τα Pinned Items (ID 5)
+        // Επιτρέπουμε τη διαχείριση (Μετονομασία / Διαγραφή) μόνο για τα Pinned Items (ID 5)
         if (item.id == 5) {
+            val options = arrayOf("Μετονομασία", "Αφαίρεση")
             AlertDialog.Builder(this)
-                .setTitle("Αφαίρεση")
-                .setMessage("Θέλετε να αφαιρέσετε τη συντόμευση '${item.title}' από το Dashboard;")
-                .setPositiveButton("Αφαίρεση") { _, _ ->
-                    removePin(item)
+                .setTitle(item.title)
+                .setItems(options) { _, which ->
+                    when (which) {
+                        0 -> showRenameDashboardPinDialog(item)
+                        1 -> {
+                            AlertDialog.Builder(this)
+                                .setTitle("Αφαίρεση")
+                                .setMessage("Θέλετε να αφαιρέσετε τη συντόμευση '${item.title}' από το Dashboard;")
+                                .setPositiveButton("Αφαίρεση") { _, _ ->
+                                    removePin(item)
+                                }
+                                .setNegativeButton("Άκυρο", null)
+                                .show()
+                        }
+                    }
                 }
-                .setNegativeButton("Άκυρο", null)
                 .show()
         }
     }
 
+    private fun showRenameDashboardPinDialog(item: DashboardItem) {
+        val input = android.widget.EditText(this)
+        input.setText(item.title)
+
+        AlertDialog.Builder(this)
+            .setTitle("Μετονομασία Συντόμευσης")
+            .setView(input)
+            .setPositiveButton("ΟΚ") { _, _ ->
+                val newName = input.text.toString().trim()
+                if (newName.isNotEmpty()) {
+                    val oldTitle = item.title
+                    val path = item.path ?: return@setPositiveButton
+
+                    // 1. Ενημέρωση SharedPreferences "dashboard_pins"
+                    val prefsPins = getSharedPreferences("dashboard_pins", MODE_PRIVATE)
+                    val savedPins = prefsPins.getString("paths", "") ?: ""
+                    val newPins = savedPins.split("|")
+                        .map { entry ->
+                            if (entry == "$oldTitle*$path") "$newName*$path" else entry
+                        }
+                        .joinToString("|")
+                    prefsPins.edit().putString("paths", newPins).apply()
+
+                    // 2. Ενημέρωση SharedPreferences "favorites" (για να συγχρονίζεται και το Drawer)
+                    val prefsFav = getSharedPreferences("favorites", MODE_PRIVATE)
+                    val savedFavs = prefsFav.getString("paths_ordered", "") ?: ""
+                    val newFavs = savedFavs.split("|")
+                        .map { entry ->
+                            if (entry == "$oldTitle*$path") "$newName*$path" else entry
+                        }
+                        .joinToString("|")
+                    prefsFav.edit().putString("paths_ordered", newFavs).apply()
+
+                    // 3. Ανανέωση Dashboard και Drawer
+                    setupItems()
+                    updateDrawerMenu()
+                    Toast.makeText(this, "Μετονομάστηκε επιτυχώς", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Άκυρο", null)
+            .show()
+    }
+
     private fun removePin(item: DashboardItem) {
-        val prefs = getSharedPreferences("dashboard_pins", MODE_PRIVATE)
-        val savedPins = prefs.getString("paths", "") ?: ""
         val entryToRemove = "${item.title}*${item.path}"
 
+        // 1. Αφαίρεση από dashboard_pins
+        val prefsPins = getSharedPreferences("dashboard_pins", MODE_PRIVATE)
+        val savedPins = prefsPins.getString("paths", "") ?: ""
         val newPins = savedPins.split("|")
-            .filter { it != entryToRemove }
+            .filter { it != entryToRemove && it.isNotEmpty() }
             .joinToString("|")
+        prefsPins.edit().putString("paths", newPins).apply()
 
-        prefs.edit().putString("paths", newPins).apply()
-        setupItems() // Refresh
+        // 2. Αφαίρεση και από favorites (προαιρετικά, αν θες να φεύγει εντελώς από παντού)
+        val prefsFav = getSharedPreferences("favorites", MODE_PRIVATE)
+        val savedFavs = prefsFav.getString("paths_ordered", "") ?: ""
+        val newFavs = savedFavs.split("|")
+            .filter { it != entryToRemove && it.isNotEmpty() }
+            .joinToString("|")
+        prefsFav.edit().putString("paths_ordered", newFavs).apply()
+
+        setupItems() // Refresh Dashboard
+        updateDrawerMenu() // Refresh Drawer
     }
 
     private fun formatSize(size: Long): String {
