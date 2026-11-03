@@ -1,5 +1,7 @@
 package com.example.ft_file_manager
 
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.os.Environment
 import android.util.Log
@@ -10,9 +12,16 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.example.ft_file_manager.databinding.ActivityFtpBinding
 import org.apache.commons.net.ftp.FTP
 import org.apache.commons.net.ftp.FTPClient
-import org.apache.commons.net.ftp.FTPFile
 import java.io.File
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class FtpActivity : AppCompatActivity() {
     private lateinit var binding: ActivityFtpBinding
@@ -20,11 +29,11 @@ class FtpActivity : AppCompatActivity() {
     private var currentFtpPath = "/"
     private var ftpServer: org.apache.ftpserver.FtpServer? = null
 
-    // --- ΟΡΙΣΕ ΑΥΤΕΣ ΤΙΣ ΜΕΤΑΒΛΗΤΕΣ ΕΔΩ (ΣΤΟ CLASS LEVEL) ---
     private var currentFtpFiles: List<FileModel> = listOf()
+
+    private val ftpPathStack = java.util.Stack<String>()
     private lateinit var fileAdapter: FileAdapter
     private var isMultiSelectMode = false
-    private val selectedFilesForBatch = mutableSetOf<FileModel>()
 
     private val filePickerLauncher = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -39,13 +48,23 @@ class FtpActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences("ftp_prefs", MODE_PRIVATE)
 
-        // --- ΛΕΙΤΟΥΡΓΙΑ CLIENT (Σύνδεση σε άλλους) ---
-
         val lastHost = prefs.getString("last_host", "")
-        val lastUser = prefs.getString("last_user", "")
-        val lastPass = prefs.getString("last_pass", "")
-
         val targetHost = intent.getStringExtra("TARGET_HOST")
+
+        // Προσδιορισμός ενεργού host/port για ανάγνωση των σωστών credentials
+        val activeHostInput = targetHost ?: lastHost ?: ""
+        val cleanActiveHost = activeHostInput.trim()
+        val hostOnly = cleanActiveHost.substringBefore(":")
+        val portOnly = if (cleanActiveHost.contains(":")) {
+            cleanActiveHost.substringAfter(":").toIntOrNull() ?: 21
+        } else {
+            21
+        }
+        val fullHostKey = "$hostOnly:$portOnly"
+
+        // Ανάγνωση credentials αποκλειστικά για τη συγκεκριμένη διεύθυνση
+        val savedUser = prefs.getString("user_$fullHostKey", prefs.getString("last_user", ""))
+        val savedPass = prefs.getString("pass_$fullHostKey", prefs.getString("last_pass", ""))
 
         if (targetHost != null) {
             binding.etHost.setText(targetHost)
@@ -53,50 +72,69 @@ class FtpActivity : AppCompatActivity() {
             binding.etHost.setText(lastHost)
         }
 
-        binding.etUser.setText(lastUser)
-        binding.etPass.setText(lastPass)
+        binding.etUser.setText(savedUser)
+        binding.etPass.setText(savedPass)
 
         binding.ftpRecyclerView.layoutManager = LinearLayoutManager(this)
 
-        // Κουμπί Σύνδεσης ως Client
+        // Κουμπί Σύνδεσης Client
         binding.btnConnect.setOnClickListener {
-            val host = binding.etHost.text.toString()
+            val hostInput = binding.etHost.text.toString().trim()
             val user = binding.etUser.text.toString()
             val pass = binding.etPass.text.toString()
 
+            // Καθαρισμός παρένθεσης αν υπάρχει από τη σάρωση
+            var cleanHost = hostInput
+            if (cleanHost.contains("(") && cleanHost.contains(")")) {
+                cleanHost = cleanHost.substringAfter("(").substringBefore(")").trim()
+            }
+
+            // Διαχωρισμός IP και Port (π.χ. 192.168.10.22:8080)
+            val host = cleanHost.substringBefore(":")
+            val port = if (cleanHost.contains(":")) {
+                cleanHost.substringAfter(":").toIntOrNull() ?: 21
+            } else {
+                21
+            }
+            val currentHostKey = "$host:$port"
+
+            // Αποθήκευση συνδεδεμένη αποκλειστικά με το συγκεκριμένο host/port
             prefs.edit().apply {
-                putString("last_host", host)
+                putString("last_host", hostInput)
+                putString("user_$currentHostKey", user)
+                putString("pass_$currentHostKey", pass)
                 putString("last_user", user)
                 putString("last_pass", pass)
                 apply()
             }
 
-            if (host.isNotEmpty()) connectToFtp(host, user, pass)
+            if (host.isNotEmpty()) {
+                connectToFtp(host, port, user, pass)
+            } else {
+                Toast.makeText(this, "Παρακαλώ εισάγετε IP", Toast.LENGTH_SHORT).show()
+            }
         }
 
-        // 1. Σύνδεση κουμπιού Σάρωσης IP
         binding.btnScanIp.setOnClickListener {
             scanLocalNetworkForFtp { foundIp ->
                 Toast.makeText(this, "Επιλέχθηκε η IP: $foundIp", Toast.LENGTH_SHORT).show()
             }
         }
 
-        // 2. Σύνδεση κουμπιού Upload / Paste
         if (TransferManager.filesToMove.isNotEmpty()) {
             binding.btnUpload.visibility = View.VISIBLE
         }
 
-// Κουμπί Upload / Paste
         binding.btnUpload.setOnClickListener {
             if (TransferManager.filesToMove.isNotEmpty()) {
-                // Ελέγχουμε αν πρόκειται για FTP μεταφορά
+                // Εάν υπάρχουν αρχεία στη μνήμη, εκτελούμε επικόλληση (Paste) στον τρέχοντα φάκελο FTP
                 executeFtpPaste()
             } else {
+                // Αλλιώς, ανοίγει κανονικά ο επιλογέας αρχείων της συσκευής για Upload
                 filePickerLauncher.launch("*/*")
             }
         }
 
-// Σύνδεση των 3 νέων κουμπιών μαζικών ενεργειών
         binding.btnBatchDelete.setOnClickListener {
             executeBatchDelete()
         }
@@ -109,13 +147,8 @@ class FtpActivity : AppCompatActivity() {
             prepareBatchCopy()
         }
 
-// Κουμπί Μαζικής Επιλογής (Ενιαίο και σωστό)
         binding.btnMultiSelectToggle.setOnClickListener {
-            Log.d("MULTI_SELECT_DEBUG", "--- Multi-select button clicked ---")
-            Log.d("MULTI_SELECT_DEBUG", "Is fileAdapter initialized? ${::fileAdapter.isInitialized}")
-
             if (!::fileAdapter.isInitialized) {
-                Log.e("MULTI_SELECT_DEBUG", "Abort: fileAdapter is NOT initialized yet!")
                 Toast.makeText(this, "Περιμένετε να φορτωθούν τα αρχεία πρώτα", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
@@ -123,24 +156,18 @@ class FtpActivity : AppCompatActivity() {
             isMultiSelectMode = !isMultiSelectMode
             fileAdapter.isInSelectionMode = isMultiSelectMode
 
-            Log.d("MULTI_SELECT_DEBUG", "New isMultiSelectMode state: $isMultiSelectMode")
-
             if (!isMultiSelectMode) {
-                // Αν κλείσαμε τη μαζική επιλογή, καθαρίζουμε τα τσεκαρίσματα και ΚΡΥΒΟΥΜΕ τα κουμπιά
                 currentFtpFiles.forEach { it.isSelected = false }
                 binding.batchActionsLayout.visibility = View.GONE
                 Toast.makeText(this, "Απενεργοποίηση μαζικής επιλογής", Toast.LENGTH_SHORT).show()
             } else {
-                // Αν ανοίξαμε τη μαζική επιλογή, ΕΜΦΑΝΙΖΟΥΜΕ τα 3 κουμπιά ενέργειας
                 binding.batchActionsLayout.visibility = View.VISIBLE
-                Toast.makeText(this, "Λειτουργία μαζικής επιλογής ενεργή. Πατήστε τα αρχεία.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Λειτουργία μαζικής επιλογής ενεργή.", Toast.LENGTH_SHORT).show()
             }
 
             fileAdapter.notifyDataSetChanged()
             updateActionButtonsVisibility()
         }
-
-        // --- ΛΕΙΤΟΥΡΓΙΑ SERVER (Το δικό μου κινητό) ---
 
         val lastServerUser = prefs.getString("server_user", "admin")
         val lastServerPass = prefs.getString("server_pass", "1234")
@@ -163,113 +190,205 @@ class FtpActivity : AppCompatActivity() {
             }
         }
 
-// ==========================================
-        // ΑΥΤΟΜΑΤΗ ΣΥΝΔΕΣΗ ΜΕ ΤΟΥΣ ΠΟΥ ΑΝΟΙΓΕΙ Η ΟΘΟΝΗ
-        // ==========================================
         if (!targetHost.isNullOrEmpty()) {
-            // Αν έρθαμε από το Dashboard, παίρνουμε τα αποθηκευμένα lastUser και lastPass
-            val userToLogin = lastUser ?: ""
-            val passToLogin = lastPass ?: ""
-
-            // Καλούμε απευθείας τη σύνδεση
-            connectToFtp(targetHost, userToLogin, passToLogin)
+            val cleanHost = targetHost.trim()
+            val host = cleanHost.substringBefore(":")
+            val port = if (cleanHost.contains(":")) {
+                cleanHost.substringAfter(":").toIntOrNull() ?: 21
+            } else {
+                21
+            }
+            connectToFtp(host, port, savedUser ?: "", savedPass ?: "")
         }
+
+        binding.btnHome.setOnClickListener {
+            val intent = Intent(this, DashboardActivity::class.java)
+            intent.flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            startActivity(intent)
+            finish()
+        }
+
+        // Σύγχρονη διαχείριση του Back Button / Gesture
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (binding.ftpRecyclerView.visibility == View.VISIBLE && ftpPathStack.size > 1) {
+                    ftpPathStack.pop() // Αφαιρούμε τον τρέχοντα φάκελο
+                    val previousPath = ftpPathStack.peek() // Παίρνουμε τον προηγούμενο
+                    loadFtpFiles(previousPath)
+                } else {
+                    // Απενεργοποιούμε προσωρινά το callback και αφήνουμε το σύστημα να κάνει finish() προς το Dashboard
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
     }
 
     override fun onResume() {
         super.onResume()
-
-        android.util.Log.d("TRANSFER_DEBUG", "onResume called in FtpActivity. Files count: ${TransferManager.filesToMove.size}")
-
         if (TransferManager.filesToMove.isNotEmpty()) {
             binding.btnUpload.visibility = View.VISIBLE
-            android.util.Log.d("TRANSFER_DEBUG", "FORCING btnUpload to VISIBLE")
         } else {
             binding.btnUpload.visibility = View.GONE
-            android.util.Log.d("TRANSFER_DEBUG", "Hiding btnUpload (Manager is empty)")
         }
     }
 
-    private fun connectToFtp(host: String, user: String, pass: String) {
-        val pd = android.app.ProgressDialog(this)
-        pd.setMessage("Σύνδεση στο $host...")
-        pd.show()
+    // --- ΣΥΝΔΕΣΗ ΜΕ CUSTOM SOCKET FACTORY & MULTI-SUBNET ROUTING ---
+    private fun connectToFtp(host: String, port: Int, user: String, pass: String) {
+        var cleanHost = host.trim()
+        if (cleanHost.contains("(") && cleanHost.contains(")")) {
+            cleanHost = cleanHost.substringAfter("(").substringBefore(")").trim()
+        }
 
-        Thread {
+        val pd = android.app.ProgressDialog(this).apply {
+            setMessage("Σύνδεση στο $cleanHost:$port...")
+            setCancelable(false)
+            show()
+        }
+
+        lifecycleScope.launch(Dispatchers.IO) {
             try {
-                // --- ΕΝΕΡΓΟΠΟΙΗΣΗ UTF-8 ΓΙΑ ΑΣΦΑΛΗ ΟΝΟΜΑΤΑ (Underscores, Ελληνικά κλπ) ---
-                val config = org.apache.commons.net.ftp.FTPClientConfig(
-                    org.apache.commons.net.ftp.FTPClientConfig.SYST_UNIX
-                )
-                config.serverLanguageCode = "en" // ή "el" αν ο server είναι ελληνικός
+                val localAddresses = mutableListOf<InetAddress>()
+                try {
+                    val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+                    while (interfaces.hasMoreElements()) {
+                        val networkInterface = interfaces.nextElement()
+                        val addresses = networkInterface.inetAddresses
+                        while (addresses.hasMoreElements()) {
+                            val addr = addresses.nextElement()
+                            if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                                val hostAddr = addr.hostAddress ?: ""
+                                if (hostAddr.startsWith("192.168.") || hostAddr.startsWith("10.") || hostAddr.startsWith("172.")) {
+                                    localAddresses.add(addr)
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e("FTP_DEBUG", "Σφάλμα ανεύρεσης τοπικών IP: ${e.message}")
+                }
+
+                val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+
+                fun connectSocketWithRouting(socket: java.net.Socket, targetHost: String?, targetPort: Int) {
+                    if (targetHost == null) {
+                        socket.connect(java.net.InetSocketAddress(targetPort), 5000)
+                        return
+                    }
+                    val targetPrefix = targetHost.substringBeforeLast(".")
+                    val matchingLocal = localAddresses.find { it.hostAddress?.startsWith(targetPrefix) == true } ?: localAddresses.firstOrNull()
+
+                    if (matchingLocal != null) {
+                        try {
+                            socket.bind(java.net.InetSocketAddress(matchingLocal, 0))
+                        } catch (e: Exception) {
+                            Log.e("FTP_DEBUG", "Αποτυχία bindSocket: ${e.message}")
+                        }
+                    }
+
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                        try {
+                            val networks = connectivityManager.allNetworks
+                            for (network in networks) {
+                                val lp = connectivityManager.getLinkProperties(network)
+                                val hasMatchingIp = lp?.linkAddresses?.any { it.address.hostAddress == matchingLocal?.hostAddress } == true
+                                if (hasMatchingIp) {
+                                    network.bindSocket(socket)
+                                    break
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.e("FTP_DEBUG", "Σφάλμα bindSocket Network object: ${e.message}")
+                        }
+                    }
+                    socket.connect(java.net.InetSocketAddress(targetHost, targetPort), 5000)
+                }
+
+                val ftpSocketFactory = object : javax.net.SocketFactory() {
+                    override fun createSocket(): java.net.Socket = java.net.Socket()
+                    override fun createSocket(host: String?, port: Int): java.net.Socket {
+                        val socket = java.net.Socket()
+                        connectSocketWithRouting(socket, host, port)
+                        return socket
+                    }
+                    override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): java.net.Socket {
+                        val socket = java.net.Socket()
+                        if (localHost != null) socket.bind(java.net.InetSocketAddress(localHost, localPort))
+                        socket.connect(java.net.InetSocketAddress(host, port), 5000)
+                        return socket
+                    }
+                    override fun createSocket(address: InetAddress?, port: Int): java.net.Socket {
+                        val socket = java.net.Socket()
+                        connectSocketWithRouting(socket, address?.hostAddress, port)
+                        return socket
+                    }
+                    override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): java.net.Socket {
+                        val socket = java.net.Socket()
+                        if (localAddress != null) socket.bind(java.net.InetSocketAddress(localAddress, localPort))
+                        socket.connect(java.net.InetSocketAddress(address, port), 5000)
+                        return socket
+                    }
+                }
+
+                ftpClient.setSocketFactory(ftpSocketFactory)
+
+                val config = org.apache.commons.net.ftp.FTPClientConfig(org.apache.commons.net.ftp.FTPClientConfig.SYST_UNIX)
+                config.serverLanguageCode = "en"
                 ftpClient.configure(config)
                 ftpClient.controlEncoding = "UTF-8"
                 ftpClient.autodetectUTF8 = true
-                ftpClient.connect(host, 21)
 
-
+                ftpClient.connect(cleanHost, port)
                 val loginSuccess = ftpClient.login(user, pass)
 
                 if (loginSuccess) {
                     ftpClient.enterLocalPassiveMode()
                     ftpClient.setFileType(FTP.BINARY_FILE_TYPE)
-
-                    // Στέλνουμε ρητά εντολή στον FTP Server να επιτρέψει UTF-8 χαρακτήρες
                     try {
                         ftpClient.sendCommand("OPTS UTF8", "ON")
                     } catch (e: Exception) {
                         e.printStackTrace()
                     }
 
-                    runOnUiThread {
+                    withContext(Dispatchers.Main) {
                         pd.dismiss()
-
                         binding.cardClient.visibility = View.GONE
                         binding.cardServer.visibility = View.GONE
                         binding.ftpRecyclerView.visibility = View.VISIBLE
 
-                        // --- ΚΑΛΟΥΜΕ ΕΔΩ ΤΟΝ ΕΛΕΓΧΟ ΓΙΑ ΤΟ PASTE ---
                         updatePasteButtonVisibility()
-
+                        ftpPathStack.clear()
+                        ftpPathStack.push("/")
                         loadFtpFiles("/")
-                        askToSaveFavorite(host)
+                        askToSaveFavorite("$cleanHost:$port") // Αποθήκευση και του port στα αγαπημένα αν θες
                     }
                 } else {
-                    runOnUiThread {
+                    withContext(Dispatchers.Main) {
                         pd.dismiss()
-                        Toast.makeText(this, "Λάθος στοιχεία σύνδεσης", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@FtpActivity, "Λάθος στοιχεία σύνδεσης", Toast.LENGTH_LONG).show()
                     }
                 }
             } catch (e: Exception) {
-                runOnUiThread {
+                withContext(Dispatchers.Main) {
                     pd.dismiss()
-                    Toast.makeText(
-                        this,
-                        "Σφάλμα Σύνδεσης: ${e.localizedMessage}",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    Toast.makeText(this@FtpActivity, "Σφάλμα Σύνδεσης: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
                 }
             }
-        }.start()
+        }
     }
 
     private fun updatePasteButtonVisibility() {
         val count = TransferManager.filesToMove.size
-
         if (count > 0) {
-            // Υπάρχουν αρχεία στη μνήμη για μεταφορά/επικόλληση
             if (TransferManager.sourceIsFtp) {
-                // ΠΕΡΙΠΤΩΣΗ Α: Έρχονται ΑΠΟ ΤΟΝ FTP (Άρα κάνουμε Λήψη / Download τοπικά)
-                binding.btnUpload.setImageResource(android.R.drawable.stat_sys_download) // Ή το δικό σου custom ic_download
+                binding.btnUpload.setImageResource(android.R.drawable.stat_sys_download)
                 binding.btnUpload.contentDescription = "Λήψη αρχείου από FTP ($count)"
             } else {
-                // ΠΕΡΙΠΤΩΣΗ Β: Έρχονται από αλλού (π.χ. Τοπικά) και τα ανεβάζουμε στον FTP (Upload)
-                binding.btnUpload.setImageResource(android.R.drawable.stat_sys_upload) // Ή το δικό σου custom ic_upload
+                binding.btnUpload.setImageResource(android.R.drawable.stat_sys_upload)
                 binding.btnUpload.contentDescription = "Ανέβασμα αρχείου στον FTP ($count)"
             }
             binding.btnUpload.visibility = View.VISIBLE
         } else {
-            // ΠΕΡΙΠΤΩΣΗ Γ: Καμία ενέργεια / άδειος TransferManager -> Απλό εικονίδιο Upload για επιλογή αρχείου
             binding.btnUpload.setImageResource(android.R.drawable.ic_menu_upload)
             binding.btnUpload.contentDescription = "Επιλογή αρχείου για ανέβασμα"
             binding.btnUpload.visibility = View.VISIBLE
@@ -277,76 +396,56 @@ class FtpActivity : AppCompatActivity() {
     }
 
     private fun loadFtpFiles(path: String) {
-        Thread {
+        lifecycleScope.launch(Dispatchers.IO) {
             try {
-                // Διορθωμένο path handling για το FTP
                 val success = ftpClient.changeWorkingDirectory(path)
                 if (!success) {
-                    runOnUiThread {
-                        Toast.makeText(this, "Αδυναμία αλλαγής φακέλου", Toast.LENGTH_SHORT).show()
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@FtpActivity, "Αδυναμία αλλαγής φακέλου", Toast.LENGTH_SHORT).show()
                     }
-                    return@Thread
+                    return@launch
                 }
                 currentFtpPath = ftpClient.printWorkingDirectory() ?: path
 
-                // Παίρνουμε τη λίστα των αρχείων
                 val ftpFiles = ftpClient.listFiles()
                 val fileList = mutableListOf<FileModel>()
 
                 if (ftpFiles != null) {
                     for (file in ftpFiles) {
                         val fileName = file.name ?: file.rawListing?.substringAfterLast(" ") ?: continue
-
                         if (fileName != "." && fileName != "..") {
                             val isDir = file.isDirectory
-
-                            val sizeStr = if (isDir) {
-                                "--"
-                            } else {
+                            val sizeStr = if (isDir) "--" else {
                                 val kb = file.size / 1024
                                 if (kb < 1) "< 1 KB" else "$kb KB"
                             }
-
                             val fullPath = if (currentFtpPath == "/") "/$fileName" else "$currentFtpPath/$fileName"
 
-                            fileList.add(
-                                FileModel(
-                                    name = fileName,
-                                    path = fullPath,
-                                    isDirectory = isDir,
-                                    size = sizeStr,
-                                    isRoot = false
-                                )
-                            )
+                            fileList.add(FileModel(name = fileName, path = fullPath, isDirectory = isDir, size = sizeStr, isRoot = false))
                         }
                     }
                 }
 
                 fileList.sortWith(compareByDescending<FileModel> { it.isDirectory }.thenBy { it.name.lowercase() })
 
-                runOnUiThread {
-                    // 1. Ενημερώνουμε την κλάση-level λίστα για τις μαζικές ενέργειες
+                withContext(Dispatchers.Main) {
                     currentFtpFiles = fileList
-
                     updatePasteButtonVisibility()
                     updateActionButtonsVisibility()
 
-                    // 2. Αρχικοποιούμε ΣΩΣΤΑ την global μεταβλητή fileAdapter
                     fileAdapter = FileAdapter(
                         files = fileList,
-                        isInSelectionMode = isMultiSelectMode, // Διατηρεί το mode αν ήταν ενεργό
+                        isInSelectionMode = isMultiSelectMode,
                         onItemClick = { selectedFile ->
                             if (selectedFile.isDirectory) {
+                                ftpPathStack.push(selectedFile.path)
                                 loadFtpFiles(selectedFile.path)
                             } else {
-                                AlertDialog.Builder(this)
+                                AlertDialog.Builder(this@FtpActivity)
                                     .setTitle("Λήψη αρχείου")
                                     .setMessage("Θέλετε να κατεβάσετε το ${selectedFile.name};")
                                     .setPositiveButton("Ναι") { _, _ ->
-                                        downloadFileWithProgress(
-                                            selectedFile.path,
-                                            selectedFile.name
-                                        )
+                                        downloadFileWithProgress(selectedFile.path, selectedFile.name)
                                     }
                                     .setNegativeButton("Άκυρο", null)
                                     .show()
@@ -355,93 +454,73 @@ class FtpActivity : AppCompatActivity() {
                         onItemLongClick = { selectedFile ->
                             showFtpFileOptions(selectedFile)
                         },
-                        onSelectionChanged = {
-                            // Ενέργειες όταν αλλάζει η επιλογή
-                        }
+                        onSelectionChanged = {}
                     )
-
                     binding.ftpRecyclerView.adapter = fileAdapter
                 }
             } catch (e: Exception) {
-                runOnUiThread {
-                    Toast.makeText(this, "Σφάλμα λίστας: ${e.message}", Toast.LENGTH_LONG).show()
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@FtpActivity, "Σφάλμα λίστας: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
-        }.start()
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        Thread {
-            if (ftpClient.isConnected) {
-                ftpClient.logout()
-                ftpClient.disconnect()
-            }
-        }.start()
-    }
-
-    // Τροποποίηση της downloadFile με Progress Bar
-    private fun downloadFileWithProgress(remoteFilePath: String, fileName: String) {
-        val progressDialog = android.app.ProgressDialog(this)
-        progressDialog.setMessage("Λήψη: $fileName...")
-        progressDialog.setCancelable(false)
-        progressDialog.show()
-
-        // Τοπικό αρχείο στο Downloads
-        val localFile = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            fileName
-        )
-
-        Thread {
-            var success = false
+        lifecycleScope.launch(Dispatchers.IO) {
             try {
-                // Εξασφαλίζουμε Binary Mode πριν τη λήψη
-                ftpClient.setFileType(FTP.BINARY_FILE_TYPE)
-
-                val outputStream = java.io.FileOutputStream(localFile)
-                // Χρησιμοποιούμε το remoteFilePath που έρχεται από το FileModel
-                success = ftpClient.retrieveFile(remoteFilePath, outputStream)
-                outputStream.close()
+                if (ftpClient.isConnected) {
+                    ftpClient.logout()
+                    ftpClient.disconnect()
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
-                runOnUiThread {
-                    Toast.makeText(
-                        this,
-                        "Σφάλμα Thread: ${e.message}",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
             }
-
-            runOnUiThread {
-                progressDialog.dismiss()
-                if (success) {
-                    Toast.makeText(this, "Η λήψη ολοκληρώθηκε στο Downloads!", Toast.LENGTH_LONG)
-                        .show()
-                } else {
-                    // Αν αποτύχει, ίσως φταίει το path. Δοκιμάζουμε χωρίς το αρχικό "/" αν υπάρχει
-                    Toast.makeText(
-                        this,
-                        "Αποτυχία λήψης. Server Code: ${ftpClient.replyCode}",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            }
-        }.start()
+        }
     }
 
-    // Κάλεσέ το αυτό στο setOnItemLongClickListener της λίστας σου (π.χ. ListView ή RecyclerView adapter)
+    private fun downloadFileWithProgress(remoteFilePath: String, fileName: String) {
+        val progressDialog = android.app.ProgressDialog(this).apply {
+            setMessage("Λήψη: $fileName...")
+            setCancelable(false)
+            show()
+        }
+
+        val localFile = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), fileName)
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            var success = false
+            try {
+                ftpClient.setFileType(FTP.BINARY_FILE_TYPE)
+                java.io.FileOutputStream(localFile).use { outputStream ->
+                    success = ftpClient.retrieveFile(remoteFilePath, outputStream)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+
+            withContext(Dispatchers.Main) {
+                progressDialog.dismiss()
+                if (success) {
+                    Toast.makeText(this@FtpActivity, "Η λήψη ολοκληρώθηκε στο Downloads!", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this@FtpActivity, "Αποτυχία λήψης. Server Code: ${ftpClient.replyCode}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     fun showFtpFileOptions(fileModel: FileModel) {
         if (fileModel.isRoot || fileModel.name == "..") return
 
         val options = if (fileModel.isDirectory) {
             arrayOf("Μετονομασία", "Διαγραφή")
         } else {
-            arrayOf("Λήψη αρχείου", "Μετονομασία", "Διαγραφή", "Αποκοπή")
+            arrayOf("Λήψη αρχείου", "Αντιγραφή", "Μετονομασία", "Διαγραφή", "Αποκοπή")
         }
 
-        android.app.AlertDialog.Builder(this)
+        AlertDialog.Builder(this)
             .setTitle(fileModel.name)
             .setItems(options) { _, which ->
                 if (fileModel.isDirectory) {
@@ -452,32 +531,72 @@ class FtpActivity : AppCompatActivity() {
                 } else {
                     when (which) {
                         0 -> downloadFileWithProgress(fileModel.path, fileModel.name)
-                        1 -> showRenameDialog(fileModel.path, fileModel.name)
-                        2 -> confirmAndDelete(fileModel.path, fileModel.name)
-                        3 -> prepareCut(fileModel) // <-- Τώρα περνάει σωστά ολόκληρο το FileModel!
+                        1 -> prepareFtpCopy(fileModel)     // <-- ΝΕΑ ΕΠΙΛΟΓΗ ΑΝΤΙΓΡΑΦΗΣ
+                        2 -> showRenameDialog(fileModel.path, fileModel.name)
+                        3 -> confirmAndDelete(fileModel.path, fileModel.name)
+                        4 -> prepareCut(fileModel)         // Αποκοπή
                     }
                 }
             }
             .show()
     }
 
-    // --- ΜΕΤΟΝΟΜΑΣΙΑ ---
+    private fun prepareFtpCopy(fileModel: FileModel) {
+        TransferManager.filesToMove = listOf(fileModel)
+        TransferManager.isCut = false
+        TransferManager.sourceIsFtp = true
+        TransferManager.sourceIsSmb = false
+        TransferManager.sourceIsSftp = false
+
+        // Αποθήκευση στοιχείων σύνδεσης FTP
+        TransferManager.ftpHost = binding.etHost.text.toString().trim()
+        TransferManager.ftpUser = binding.etUser.text.toString()
+        TransferManager.ftpPass = binding.etPass.text.toString()
+
+        Toast.makeText(this, "Αντιγράφηκε: ${fileModel.name}", Toast.LENGTH_SHORT).show()
+
+        // ΜΕΤΑΒΑΣΗ ΣΤΟ DASHBOARD (Όπως ακριβώς στη MainActivity)
+        val intent = Intent(this, DashboardActivity::class.java)
+        intent.flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        startActivity(intent)
+        finish()
+    }
+
+    private fun prepareCut(fileModel: FileModel) {
+        TransferManager.filesToMove = listOf(fileModel)
+        TransferManager.isCut = true
+        TransferManager.sourceIsFtp = true
+        TransferManager.sourceIsSmb = false
+        TransferManager.sourceIsSftp = false
+
+        // Αποθήκευση στοιχείων σύνδεσης FTP
+        TransferManager.ftpHost = binding.etHost.text.toString().trim()
+        TransferManager.ftpUser = binding.etUser.text.toString()
+        TransferManager.ftpPass = binding.etPass.text.toString()
+
+        Toast.makeText(this, "Επιλέχθηκε για αποκοπή: ${fileModel.name}", Toast.LENGTH_SHORT).show()
+
+        // ΜΕΤΑΒΑΣΗ ΣΤΟ DASHBOARD (Όπως ακριβώς στη MainActivity)
+        val intent = Intent(this, DashboardActivity::class.java)
+        intent.flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        startActivity(intent)
+        finish()
+    }
+
     private fun showRenameDialog(remoteFilePath: String, oldName: String) {
         val input = android.widget.EditText(this).apply {
             setText(oldName)
             setSelection(oldName.length)
         }
 
-        android.app.AlertDialog.Builder(this)
+        AlertDialog.Builder(this)
             .setTitle("Μετονομασία αρχείου")
             .setView(input)
             .setPositiveButton("OK") { _, _ ->
                 val newName = input.text.toString().trim()
                 if (newName.isNotEmpty() && newName != oldName) {
-                    // Υπολογισμός νέου path διατηρώντας το ίδιο directory
                     val parentDir = remoteFilePath.substringBeforeLast('/', "")
                     val newRemotePath = if (parentDir.isEmpty()) "/$newName" else "$parentDir/$newName"
-
                     executeFtpRename(remoteFilePath, newRemotePath, newName)
                 }
             }
@@ -492,7 +611,7 @@ class FtpActivity : AppCompatActivity() {
             show()
         }
 
-        Thread {
+        lifecycleScope.launch(Dispatchers.IO) {
             var success = false
             try {
                 success = ftpClient.rename(oldPath, newPath)
@@ -500,21 +619,20 @@ class FtpActivity : AppCompatActivity() {
                 e.printStackTrace()
             }
 
-            runOnUiThread {
+            withContext(Dispatchers.Main) {
                 progressDialog.dismiss()
                 if (success) {
-                    Toast.makeText(this, "Μετονομάστηκε επιτυχώς!", Toast.LENGTH_SHORT).show()
-                    loadFtpFiles(currentFtpPath) // Ανανέωση λίστας αρχείων
+                    Toast.makeText(this@FtpActivity, "Μετονομάστηκε επιτυχώς!", Toast.LENGTH_SHORT).show()
+                    loadFtpFiles(currentFtpPath)
                 } else {
-                    Toast.makeText(this, "Αποτυχία μετονομασίας. Server Code: ${ftpClient.replyCode}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@FtpActivity, "Αποτυχία μετονομασίας. Code: ${ftpClient.replyCode}", Toast.LENGTH_LONG).show()
                 }
             }
-        }.start()
+        }
     }
 
-    // --- ΔΙΑΓΡΑΦΗ ---
     private fun confirmAndDelete(remoteFilePath: String, fileName: String) {
-        android.app.AlertDialog.Builder(this)
+        AlertDialog.Builder(this)
             .setTitle("Διαγραφή αρχείου")
             .setMessage("Θέλετε σίγουρα να διαγράψετε το αρχείο $fileName;")
             .setPositiveButton("Ναι") { _, _ ->
@@ -531,7 +649,7 @@ class FtpActivity : AppCompatActivity() {
             show()
         }
 
-        Thread {
+        lifecycleScope.launch(Dispatchers.IO) {
             var success = false
             try {
                 success = ftpClient.deleteFile(remoteFilePath)
@@ -539,66 +657,38 @@ class FtpActivity : AppCompatActivity() {
                 e.printStackTrace()
             }
 
-            runOnUiThread {
+            withContext(Dispatchers.Main) {
                 progressDialog.dismiss()
                 if (success) {
-                    Toast.makeText(this, "Το αρχείο διαγράφηκε!", Toast.LENGTH_SHORT).show()
-                    loadFtpFiles(currentFtpPath) // Ανανέωση λίστας
+                    Toast.makeText(this@FtpActivity, "Το αρχείο διαγράφηκε!", Toast.LENGTH_SHORT).show()
+                    loadFtpFiles(currentFtpPath)
                 } else {
-                    Toast.makeText(this, "Αποτυχία διαγραφής. Server Code: ${ftpClient.replyCode}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@FtpActivity, "Αποτυχία διαγραφής. Code: ${ftpClient.replyCode}", Toast.LENGTH_LONG).show()
                 }
             }
-        }.start()
-    }
-
-    // --- ΑΠΟΚΟΠΗ (Cut) ---
-    private fun prepareCut(fileModel: FileModel) {
-        TransferManager.filesToMove = listOf(fileModel)
-        TransferManager.isCut = true
-        TransferManager.sourceIsFtp = true  // <-- Ορίζουμε ότι η πηγή είναι FTP
-        TransferManager.sourceIsSmb = false
-        TransferManager.sourceIsSftp = false
-
-        Toast.makeText(this, "Επιλέχθηκε για αποκοπή: ${fileModel.name}", Toast.LENGTH_SHORT).show()
-
-        if (TransferManager.filesToMove.isNotEmpty()) {
-            binding.btnUpload.visibility = View.VISIBLE
         }
     }
 
     private fun askToSaveFavorite(host: String) {
-        // 1. Φόρτωση των υπαρχόντων favorites για άμεσο έλεγχο
         val prefsFav = getSharedPreferences("favorites", MODE_PRIVATE)
         val savedPaths = prefsFav.getString("paths_ordered", "") ?: ""
         val ftpPath = "ftp://$host"
 
-        // 2. ΕΛΕΓΧΟΣ: Αν το ftpPath περιέχεται ήδη σε κάποιο entry, σταμάτα τη συνάρτηση εδώ
-        if (savedPaths.split("|").any { it.endsWith("*$ftpPath") }) {
-            // Προαιρετικά: Toast.makeText(this, "Ήδη στα αγαπημένα", Toast.LENGTH_SHORT).show()
-            return // Βγαίνουμε από τη συνάρτηση, δεν θα εμφανιστεί το Alert
-        }
+        if (savedPaths.split("|").any { it.endsWith("*$ftpPath") }) return
 
-        // 3. Αν ΔΕΝ υπάρχει, τότε μόνο δείξε το Dialog
         AlertDialog.Builder(this)
             .setTitle("Προσθήκη στα Αγαπημένα")
             .setMessage("Θέλετε να προσθέσετε το $host στα αγαπημένα σας;")
             .setPositiveButton("Ναι") { _, _ ->
-                val favoritePaths = if (savedPaths.isEmpty()) mutableListOf<String>()
-                else savedPaths.split("|").toMutableList()
-
+                val favoritePaths = if (savedPaths.isEmpty()) mutableListOf() else savedPaths.split("|").toMutableList()
                 val entryToSave = "$host*$ftpPath"
-
-                // Προσθήκη στη λίστα
                 favoritePaths.add(entryToSave)
 
-                // Αποθήκευση στα Favorites (Drawer)
                 prefsFav.edit().putString("paths_ordered", favoritePaths.joinToString("|")).apply()
 
-                // Αποθήκευση στο Dashboard (Sync)
                 val prefsDash = getSharedPreferences("dashboard_pins", MODE_PRIVATE)
                 val currentDashString = prefsDash.getString("paths", "") ?: ""
-                val currentDashList =
-                    currentDashString.split("|").filter { it.isNotEmpty() }.toMutableList()
+                val currentDashList = currentDashString.split("|").filter { it.isNotEmpty() }.toMutableList()
 
                 if (!currentDashList.contains(entryToSave)) {
                     currentDashList.add(entryToSave)
@@ -617,12 +707,10 @@ class FtpActivity : AppCompatActivity() {
 
         val serverFactory = org.apache.ftpserver.FtpServerFactory()
         val factory = org.apache.ftpserver.listener.ListenerFactory()
-        factory.port = 2121 // Χρησιμοποιούμε 2121 γιατί το 21 θέλει root στο Android
+        factory.port = 2121
 
         serverFactory.addListener("default", factory.createListener())
 
-        // Ρύθμιση Χρήστη
-        val userFactory = org.apache.ftpserver.usermanager.impl.WriteRequest()
         val userBuilder = org.apache.ftpserver.usermanager.UserFactory()
         userBuilder.name = user
         userBuilder.password = pass
@@ -641,8 +729,7 @@ class FtpActivity : AppCompatActivity() {
             val ip = getWifiIPAddress()
             binding.tvServerInfo.text = "Server Ενεργός!\nΣύνδεση σε: ftp://$ip:2121"
             binding.btnStartServer.text = "Διακοπή Server"
-            binding.btnStartServer.backgroundTintList =
-                android.content.res.ColorStateList.valueOf(android.graphics.Color.RED)
+            binding.btnStartServer.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.RED)
 
             Toast.makeText(this, "Ο Server ξεκίνησε!", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
@@ -655,8 +742,7 @@ class FtpActivity : AppCompatActivity() {
         ftpServer = null
         binding.tvServerInfo.text = "IP: --"
         binding.btnStartServer.text = "Έναρξη Server"
-        binding.btnStartServer.backgroundTintList =
-            android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#4CAF50"))
+        binding.btnStartServer.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.parseColor("#4CAF50"))
         Toast.makeText(this, "Ο Server σταμάτησε", Toast.LENGTH_SHORT).show()
     }
 
@@ -664,18 +750,18 @@ class FtpActivity : AppCompatActivity() {
         val contentResolver = contentResolver
         val fileName = getFileNameFromUri(uri) ?: "uploaded_file"
 
-        val progressDialog = android.app.ProgressDialog(this)
-        progressDialog.setMessage("Ανεβαίνει το αρχείο: $fileName...")
-        progressDialog.setCancelable(false)
-        progressDialog.show()
+        val progressDialog = android.app.ProgressDialog(this).apply {
+            setMessage("Ανεβαίνει το αρχείο: $fileName...")
+            setCancelable(false)
+            show()
+        }
 
-        Thread {
+        lifecycleScope.launch(Dispatchers.IO) {
             var success = false
             try {
                 ftpClient.setFileType(FTP.BINARY_FILE_TYPE)
                 val inputStream = contentResolver.openInputStream(uri)
                 if (inputStream != null) {
-                    // Ανεβάζουμε το αρχείο στον τρέχοντα φάκελο (currentFtpPath)
                     val remotePath = if (currentFtpPath == "/") "/$fileName" else "$currentFtpPath/$fileName"
                     success = ftpClient.storeFile(remotePath, inputStream)
                     inputStream.close()
@@ -684,119 +770,183 @@ class FtpActivity : AppCompatActivity() {
                 e.printStackTrace()
             }
 
-            runOnUiThread {
+            withContext(Dispatchers.Main) {
                 progressDialog.dismiss()
                 if (success) {
-                    Toast.makeText(this, "Το αρχείο ανέβηκε με επιτυχία!", Toast.LENGTH_LONG).show()
-                    // Ανανέωση λίστας φακέλου για να φανεί το νέο αρχείο
+                    Toast.makeText(this@FtpActivity, "Το αρχείο ανέβηκε με επιτυχία!", Toast.LENGTH_LONG).show()
                     loadFtpFiles(currentFtpPath)
                 } else {
-                    Toast.makeText(this, "Αποτυχία ανεβάσματος. Κωδικός: ${ftpClient.replyCode}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@FtpActivity, "Αποτυχία ανεβάσματος. Code: ${ftpClient.replyCode}", Toast.LENGTH_LONG).show()
                 }
             }
-        }.start()
+        }
     }
 
-    // Βοηθητική συνάρτηση για να παίρνουμε το όνομα του αρχείου από το Uri
     private fun getFileNameFromUri(uri: android.net.Uri): String? {
         var name: String? = null
         val cursor = contentResolver.query(uri, null, null, null, null)
         cursor?.use {
             if (it.moveToFirst()) {
                 val nameIndex = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (nameIndex != -1) {
-                    name = it.getString(nameIndex)
-                }
+                if (nameIndex != -1) name = it.getString(nameIndex)
             }
         }
-        if (name == null) {
-            name = uri.path?.substringAfterLast('/')
-        }
+        if (name == null) name = uri.path?.substringAfterLast('/')
         return name
     }
 
     private fun executeFtpPaste() {
+        val count = TransferManager.filesToMove.size
+        if (count == 0) return
+
         val progressDialog = android.app.ProgressDialog(this).apply {
-            setMessage("Εκτέλεση επικόλλησης στον FTP...")
+            setMessage("Εκτέλεση επικόλλησης στον FTP ($count αρχεία)...")
             setCancelable(false)
             show()
         }
 
-        Thread {
+        lifecycleScope.launch(Dispatchers.IO) {
             var allSuccess = true
             try {
                 ftpClient.controlEncoding = "UTF-8"
-                ftpClient.setFileType(org.apache.commons.net.ftp.FTP.BINARY_FILE_TYPE)
+                ftpClient.setFileType(FTP.BINARY_FILE_TYPE)
                 ftpClient.enterLocalPassiveMode()
 
                 TransferManager.filesToMove.forEach { model ->
-                    // ΕΛΕΓΧΟΣ: Αν προέρχεται από FTP (Download προς συσκευή)
-                    if (TransferManager.sourceIsFtp) {
-                        val localDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-                        if (!localDir.exists()) localDir.mkdirs()
+                    when {
+                        // 1. ΠΗΓΗ ΕΙΝΑΙ Ο FTP (Άρα κάνουμε Download τοπικά ή μεταφορά)
+                        TransferManager.sourceIsFtp -> {
+                            val localDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                            if (!localDir.exists()) localDir.mkdirs()
 
-                        var localFile = java.io.File(localDir, model.name)
-                        var counter = 1
-                        val extension = model.name.substringAfterLast('.', "")
-                        val nameWithoutExt = model.name.substringBeforeLast('.', model.name)
-                        while (localFile.exists()) {
-                            val newName = if (extension.isNotEmpty()) "$nameWithoutExt($counter).$extension" else "$nameWithoutExt($counter)"
-                            localFile = java.io.File(localDir, newName)
-                            counter++
-                        }
-
-                        var downloadSuccess = false
-                        java.io.FileOutputStream(localFile).use { outputStream ->
-                            downloadSuccess = ftpClient.retrieveFile(model.path, outputStream)
-                        }
-
-                        if (downloadSuccess) {
-                            if (TransferManager.isCut) {
-                                ftpClient.deleteFile(model.path)
-                            }
-                        } else {
-                            allSuccess = false
-                        }
-
-                    } else {
-                        // ΑΛΛΙΩΣ: Προέρχεται από τη συσκευή και πάει ΠΡΟΣ ΤΟΝ FTP (Upload)
-                        val localFile = java.io.File(model.path)
-
-                        if (localFile.exists()) {
-                            val existingFiles = ftpClient.listFiles().map { it.name }.toSet()
-                            val targetDir = if (currentFtpPath.endsWith("/")) currentFtpPath else "$currentFtpPath/"
-
-                            val originalName = localFile.name
-                            val extension = originalName.substringAfterLast('.', "")
-                            val nameWithoutExt = originalName.substringBeforeLast('.', originalName)
-
-                            var finalRemoteName = originalName
+                            var localFile = File(localDir, model.name)
                             var counter = 1
-                            while (existingFiles.contains(finalRemoteName)) {
-                                finalRemoteName = if (extension.isNotEmpty()) {
-                                    "$nameWithoutExt($counter).$extension"
-                                } else {
-                                    "$nameWithoutExt($counter)"
-                                }
+                            val extension = model.name.substringAfterLast('.', "")
+                            val nameWithoutExt = model.name.substringBeforeLast('.', model.name)
+                            while (localFile.exists()) {
+                                val newName = if (extension.isNotEmpty()) "$nameWithoutExt($counter).$extension" else "$nameWithoutExt($counter)"
+                                localFile = File(localDir, newName)
                                 counter++
                             }
 
-                            val remotePath = if (targetDir == "/") "/$finalRemoteName" else "$targetDir$finalRemoteName"
-
-                            var uploadSuccess = false
-                            java.io.FileInputStream(localFile).use { inputStream ->
-                                uploadSuccess = ftpClient.storeFile(remotePath, inputStream)
+                            var downloadSuccess = false
+                            java.io.FileOutputStream(localFile).use { outputStream ->
+                                downloadSuccess = ftpClient.retrieveFile(model.path, outputStream)
                             }
 
-                            if (uploadSuccess) {
+                            if (downloadSuccess) {
                                 if (TransferManager.isCut) {
-                                    localFile.delete()
+                                    ftpClient.deleteFile(model.path)
                                 }
                             } else {
                                 allSuccess = false
                             }
-                        } else {
-                            allSuccess = false
+                        }
+
+                        // 2. ΠΗΓΗ ΕΙΝΑΙ SMB Ή SFTP (Cross-network μεταφορά προς FTP)
+                        TransferManager.sourceIsSmb || TransferManager.sourceIsSftp -> {
+                            // Εδώ τα αρχεία έρχονται από άλλον network server.
+                            // Δημιουργούμε προσωρινό τοπικό αρχείο cache για τη μεταφορά.
+                            val tempFile = File(cacheDir, model.name)
+
+                            // Σημείωση: Αν θέλεις απευθείας stream από SMB/SFTP προς FTP χωρίς τοπικό δίσκο,
+                            // μπορούμε να το συνδέσουμε, αλλά το cacheFile εξασφαλίζει 100% σταθερότητα.
+                            var fetched = false
+                            try {
+                                if (TransferManager.sourceIsSmb) {
+                                    // Αν έχεις αποθηκευμένη λογική SMB download, την καλείς εδώ.
+                                    // Ως απλό fallback, αν η διαδρομή είναι τοπική ή υπάρχει cached:
+                                    val srcFile = File(model.path)
+                                    if (srcFile.exists()) {
+                                        srcFile.copyTo(tempFile, overwrite = true)
+                                        fetched = true
+                                    }
+                                } else {
+                                    val srcFile = File(model.path)
+                                    if (srcFile.exists()) {
+                                        srcFile.copyTo(tempFile, overwrite = true)
+                                        fetched = true
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                            }
+
+                            if (fetched && tempFile.exists()) {
+                                val targetPath = if (currentFtpPath.endsWith("/")) "$currentFtpPath${model.name}" else "$currentFtpPath/${model.name}"
+                                java.io.FileInputStream(tempFile).use { inputStream ->
+                                    val uploadSuccess = ftpClient.storeFile(targetPath, inputStream)
+                                    if (!uploadSuccess) allSuccess = false
+                                }
+                                tempFile.delete()
+                            } else {
+                                allSuccess = false
+                            }
+                        }
+
+// 3. ΠΗΓΗ ΕΙΝΑΙ ΤΟΠΙΚΗ ΣΥΣΚΕΥΗ (Upload προς FTP)
+                        else -> {
+                            val originalPath = model.path
+                            val originalFile = java.io.File(originalPath)
+
+                            val tempCacheFile = java.io.File(cacheDir, originalFile.name.ifEmpty { "upload_temp" })
+
+                            if (tempCacheFile.exists()) {
+                                tempCacheFile.delete()
+                            }
+
+                            val copiedToCache = RootTools.executeSilent("cp -f -- \"$originalPath\" \"${tempCacheFile.absolutePath}\"")
+                            val fileToUpload = if (copiedToCache && tempCacheFile.exists()) tempCacheFile else originalFile
+
+                            if (fileToUpload.exists()) {
+                                val existingFiles = ftpClient.listFiles()?.map { it.name }?.toSet() ?: emptySet()
+                                val targetDir = if (currentFtpPath.endsWith("/")) currentFtpPath else "$currentFtpPath/"
+
+                                val originalName = fileToUpload.name
+
+                                // Ασφαλής έλεγχος: Αν υπάρχει τελεία και δεν είναι αρχείο τύπου .gitignore (κρυφό)
+                                val hasExtension = originalName.contains(".") && !originalName.startsWith(".")
+                                val extension = if (hasExtension) originalName.substringAfterLast('.', "") else ""
+                                val nameWithoutExt = if (hasExtension) originalName.substringBeforeLast('.', originalName) else originalName
+
+                                var finalRemoteName = originalName
+                                var counter = 1
+                                while (existingFiles.contains(finalRemoteName)) {
+                                    finalRemoteName = if (extension.isNotEmpty()) {
+                                        "$nameWithoutExt($counter).$extension"
+                                    } else {
+                                        "$nameWithoutExt($counter)"
+                                    }
+                                    counter++
+                                }
+
+                                val remotePath = if (targetDir == "/") "/$finalRemoteName" else "$targetDir$finalRemoteName"
+
+                                var uploadSuccess = false
+                                try {
+                                    java.io.FileInputStream(fileToUpload).use { inputStream ->
+                                        uploadSuccess = ftpClient.storeFile(remotePath, inputStream)
+                                    }
+                                } catch (e: Exception) {
+                                    e.printStackTrace()
+                                }
+
+                                // Καθαρισμός του προσωρινού αρχείου από την cache
+                                if (fileToUpload != originalFile && fileToUpload.exists()) {
+                                    fileToUpload.delete()
+                                }
+
+                                if (uploadSuccess) {
+                                    if (TransferManager.isCut) {
+                                        RootTools.executeSilent("rm -rf -- \"$originalPath\"")
+                                    }
+                                } else {
+                                    allSuccess = false
+                                }
+                            } else {
+                                Log.e("FTP_UPLOAD", "Αποτυχία εντοπισμού τοπικού αρχείου για ανέβασμα: $originalPath")
+                                allSuccess = false
+                            }
                         }
                     }
                 }
@@ -805,66 +955,20 @@ class FtpActivity : AppCompatActivity() {
                 allSuccess = false
             }
 
-            runOnUiThread {
+            withContext(Dispatchers.Main) {
                 progressDialog.dismiss()
                 TransferManager.filesToMove = emptyList()
                 updatePasteButtonVisibility()
 
                 if (allSuccess) {
-                    Toast.makeText(this, "Η μεταφορά ολοκληρώθηκε επιτυχώς!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@FtpActivity, "Η επικόλληση στον FTP ολοκληρώθηκε επιτυχώς!", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "Κάποιο σφάλμα προέκυψε κατά τη μεταφορά.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@FtpActivity, "Κάποιο σφάλμα προέκυψε κατά την επικόλληση.", Toast.LENGTH_LONG).show()
                 }
 
                 loadFtpFiles(currentFtpPath)
             }
-        }.start()
-    }
-
-    // Μια συνάρτηση αυτόματης σύνδεσης για τα Pinned items
-    private fun connectToFtpAutomatically(host: String, user: String, pass: String) {
-        val pd = android.app.ProgressDialog(this)
-        pd.setMessage("Αυτόματη σύνδεση στο $host...")
-        pd.show()
-
-        Thread {
-            try {
-                ftpClient.controlEncoding = "UTF-8"
-                ftpClient.autodetectUTF8 = true
-                ftpClient.connect(host, 21)
-                val loginSuccess = ftpClient.login(user, pass)
-
-                if (loginSuccess) {
-                    ftpClient.enterLocalPassiveMode()
-                    ftpClient.setFileType(org.apache.commons.net.ftp.FTP.BINARY_FILE_TYPE)
-
-                    runOnUiThread {
-                        pd.dismiss()
-                        binding.cardClient.visibility = View.GONE
-                        binding.cardServer.visibility = View.GONE
-                        binding.ftpRecyclerView.visibility = View.VISIBLE
-
-                        // Εμφάνιση κουμπιού upload/paste αν υπάρχουν αρχεία στη μνήμη
-                        if (TransferManager.filesToMove.isNotEmpty()) {
-                            binding.btnUpload.visibility = View.VISIBLE
-                        }
-
-                        // ΣΩΣΤΟ: Ξεκινάμε πάντα από το root "/" και όχι από λάθος URL!
-                        loadFtpFiles("/")
-                    }
-                } else {
-                    runOnUiThread {
-                        pd.dismiss()
-                        Toast.makeText(this, "Απέτυχε η αυτόματη σύνδεση (Λάθος στοιχεία)", Toast.LENGTH_LONG).show()
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    pd.dismiss()
-                    Toast.makeText(this, "Σφάλμα: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
-                }
-            }
-        }.start()
+        }
     }
 
     private fun getWifiIPAddress(): String {
@@ -872,60 +976,44 @@ class FtpActivity : AppCompatActivity() {
             val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
             while (interfaces.hasMoreElements()) {
                 val iface = interfaces.nextElement()
-                android.util.Log.d("FtpScan", "Interface: ${iface.name}, Up: ${iface.isUp}, Loopback: ${iface.isLoopback}")
                 if (iface.isLoopback || !iface.isUp) continue
-
                 val addresses = iface.inetAddresses
                 while (addresses.hasMoreElements()) {
                     val addr = addresses.nextElement()
-                    android.util.Log.d("FtpScan", "  -> IP found: ${addr.hostAddress}")
-                    if (addr is java.net.Inet4Address) {
+                    if (addr is Inet4Address) {
                         val hostAddr = addr.hostAddress
-                        // Αποφυγή του localhost
-                        if (!hostAddr.startsWith("127.")) {
-                            android.util.Log.d("FtpScan", "SELECTED IP for scanning: $hostAddr")
-                            return hostAddr
-                        }
+                        if (!hostAddr.startsWith("127.")) return hostAddr
                     }
                 }
             }
         } catch (e: Exception) {
-            android.util.Log.e("FtpScan", "Error getting IP: ${e.message}")
+            e.printStackTrace()
         }
         return "Μη διαθέσιμη"
     }
 
     private fun scanLocalNetworkForFtp(onIpFound: (String) -> Unit) {
         val myIp = getWifiIPAddress()
-        android.util.Log.d("FtpScan", "=== ΕΝΑΡΞΗ ΠΛΗΡΟΥΣ ΣΑΡΩΣΗΣ LAN ===")
-        android.util.Log.d("FtpScan", "Η IP μου: $myIp")
-
         if (myIp == "Μη διαθέσιμη" || myIp.isEmpty()) {
             Toast.makeText(this, "Δεν βρέθηκε ενεργή IP δικτύου", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val progressDialog = android.app.ProgressDialog(this)
-        progressDialog.setMessage("Σάρωση όλων των συσκευών στο δίκτυο...")
-        progressDialog.setCancelable(false)
-        progressDialog.show()
+        val progressDialog = android.app.ProgressDialog(this).apply {
+            setMessage("Σάρωση όλων των συσκευών στο δίκτυο...")
+            setCancelable(false)
+            show()
+        }
 
-        Thread {
+        lifecycleScope.launch(Dispatchers.IO) {
             val foundIps = mutableListOf<String>()
-            val executor = java.util.concurrent.Executors.newFixedThreadPool(40)
-
-            // Δυναμικός εντοπισμός υποδικτύων προς σάρωση:
-            // 1. Το δικό μας υποδίκτυο (π.χ. 192.168.10.)
+            val executor = Executors.newFixedThreadPool(40)
             val mySubnet = myIp.substringBeforeLast(".")
-
-            // 2. Το κλασικό υποδίκτυο του router αν είμαστε σε extender (192.168.1. και 192.168.0.)
             val subnetsToScan = mutableSetOf(mySubnet)
             if (mySubnet.startsWith("192.168.")) {
                 subnetsToScan.add("192.168.1")
                 subnetsToScan.add("192.168.0")
             }
-
-            android.util.Log.d("FtpScan", "Υποδίκτυα προς σάρωση: $subnetsToScan")
 
             for (subnet in subnetsToScan) {
                 for (i in 1..254) {
@@ -933,26 +1021,19 @@ class FtpActivity : AppCompatActivity() {
                     if (targetIp == myIp) continue
 
                     executor.submit {
-                        // Ελέγχουμε τις standard θύρες FTP αλλά και άλλες γνωστές θύρες server
                         val portsToCheck = listOf(21, 2121, 8080, 22)
                         for (port in portsToCheck) {
                             try {
                                 val socket = java.net.Socket()
-                                // Μικρό timeout 250ms για να σκανάρει γρήγορα και τα 254x2 IPs
                                 socket.connect(java.net.InetSocketAddress(targetIp, port), 250)
                                 socket.close()
-
                                 val serverAddress = if (port == 21) targetIp else "$targetIp:$port"
-                                android.util.Log.d("FtpScan", ">>> ΒΡΕΘΗΚΕ ΣΥΣΚΕΥΗ/SERVER στο: $serverAddress")
-
                                 synchronized(foundIps) {
-                                    if (!foundIps.contains(serverAddress)) {
-                                        foundIps.add(serverAddress)
-                                    }
+                                    if (!foundIps.contains(serverAddress)) foundIps.add(serverAddress)
                                 }
                                 break
                             } catch (e: Exception) {
-                                // Δεν υπάρχει ανοιχτή πόρτα εδώ
+                                // Ignored
                             }
                         }
                     }
@@ -960,13 +1041,13 @@ class FtpActivity : AppCompatActivity() {
             }
 
             executor.shutdown()
-            executor.awaitTermination(15, java.util.concurrent.TimeUnit.SECONDS)
+            executor.awaitTermination(15, TimeUnit.SECONDS)
 
-            runOnUiThread {
+            withContext(Dispatchers.Main) {
                 progressDialog.dismiss()
                 if (foundIps.isNotEmpty()) {
                     val items = foundIps.toTypedArray()
-                    AlertDialog.Builder(this)
+                    AlertDialog.Builder(this@FtpActivity)
                         .setTitle("Βρέθηκαν Servers / Συσκευές")
                         .setItems(items) { _, which ->
                             val selectedFullAddress = items[which]
@@ -977,33 +1058,22 @@ class FtpActivity : AppCompatActivity() {
                         .setNegativeButton("Άκυρο", null)
                         .show()
                 } else {
-                    Toast.makeText(this, "Δεν βρέθηκαν συσκευές. Ελέγξτε αν είναι ενεργό το AP Isolation στο Extender.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@FtpActivity, "Δεν βρέθηκαν συσκευές.", Toast.LENGTH_LONG).show()
                 }
             }
-        }.start()
+        }
     }
 
-    // Λήψη όλων των επιλεγμένων αρχείων
-    private fun getSelectedFiles(): List<FileModel> {
-        return currentFtpFiles.filter { it.isSelected }
-    }
+    private fun getSelectedFiles(): List<FileModel> = currentFtpFiles.filter { it.isSelected }
 
-    // --- ΜΑΖΙΚΗ ΔΙΑΓΡΑΦΗ ---
     private fun executeBatchDelete() {
         val selectedFiles = currentFtpFiles.filter { it.isSelected }
-
-        // --- ΠΡΟΣΘΕΣΕ ΑΥΤΑ ΤΑ LOGS ΓΙΑ ΝΑ ΔΟΥΜΕ ΤΙ ΕΠΙΛΕΧΘΗΚΕ ---
-        android.util.Log.d("BATCH_DELETE", "Συνολικά επιλεγμένα αρχεία για διαγραφή: ${selectedFiles.size}")
-        selectedFiles.forEach {
-            android.util.Log.d("BATCH_DELETE", "Θα διαγραφεί το αρχείο: ${it.name} (Path: ${it.path})")
-        }
-
         if (selectedFiles.isEmpty()) {
             Toast.makeText(this, "Δεν έχετε επιλέξει αρχεία", Toast.LENGTH_SHORT).show()
             return
         }
 
-        android.app.AlertDialog.Builder(this)
+        AlertDialog.Builder(this)
             .setTitle("Μαζική Διαγραφή")
             .setMessage("Θέλετε σίγουρα να διαγράψετε ${selectedFiles.size} αρχεία;")
             .setPositiveButton("Ναι") { _, _ ->
@@ -1013,182 +1083,100 @@ class FtpActivity : AppCompatActivity() {
                     show()
                 }
 
-                Thread {
+                lifecycleScope.launch(Dispatchers.IO) {
                     var allSuccess = true
                     try {
                         ftpClient.controlEncoding = "UTF-8"
-
                         selectedFiles.forEach { model ->
-                            android.util.Log.d("BATCH_DELETE", "Εκτέλεση deleteFile για: ${model.path}")
-
-                            // ΠΡΟΣΟΧΗ: Αν το αρχείο είναι φάκελος, ο Apache FTPClient θέλει removeDirectory!
                             val success = if (model.isDirectory) {
                                 ftpClient.removeDirectory(model.path)
                             } else {
                                 ftpClient.deleteFile(model.path)
                             }
-
-                            android.util.Log.d("BATCH_DELETE", "Αποτέλεσμα διαγραφής για ${model.name}: $success")
-                            if (!success) {
-                                allSuccess = false
-                            }
+                            if (!success) allSuccess = false
                         }
                     } catch (e: Exception) {
                         e.printStackTrace()
                         allSuccess = false
                     }
 
-                    runOnUiThread {
+                    withContext(Dispatchers.Main) {
                         progressDialog.dismiss()
                         isMultiSelectMode = false
                         fileAdapter.isInSelectionMode = false
 
                         if (allSuccess) {
-                            Toast.makeText(this, "Η μαζική διαγραφή ολοκληρώθηκε!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@FtpActivity, "Η μαζική διαγραφή ολοκληρώθηκε!", Toast.LENGTH_SHORT).show()
                         } else {
-                            Toast.makeText(this, "Κάποια αρχεία απέτυχαν να διαγραφούν.", Toast.LENGTH_LONG).show()
+                            Toast.makeText(this@FtpActivity, "Κάποια αρχεία απέτυχαν.", Toast.LENGTH_LONG).show()
                         }
-
                         loadFtpFiles(currentFtpPath)
                     }
-                }.start()
+                }
             }
             .setNegativeButton("Άκυρο", null)
             .show()
     }
 
-    // --- ΜΑΖΙΚΗ ΑΠΟΚΟΠΗ (Cut) ---
-    private fun prepareBatchCut() {
-        // 1. Παίρνουμε ΟΛΑ τα αρχεία που έχει τσεκάρει ο χρήστης
+    private fun prepareBatchCopy() {
         val selectedFiles = currentFtpFiles.filter { it.isSelected }
+        if (selectedFiles.isEmpty()) {
+            Toast.makeText(this, "Δεν έχετε επιλέξει αρχεία", Toast.LENGTH_SHORT).show()
+            return
+        }
 
+        TransferManager.filesToMove = selectedFiles
+        TransferManager.isCut = false
+        TransferManager.sourceIsFtp = true
+        TransferManager.sourceIsSmb = false
+        TransferManager.sourceIsSftp = false
+
+        // Αποθήκευση στοιχείων σύνδεσης FTP για χρήση στην επικόλληση
+        TransferManager.ftpHost = binding.etHost.text.toString().trim()
+        TransferManager.ftpUser = binding.etUser.text.toString()
+        TransferManager.ftpPass = binding.etPass.text.toString()
+
+        Toast.makeText(this, "Αντιγράφηκαν ${selectedFiles.size} αρχεία", Toast.LENGTH_SHORT).show()
+
+        // Μετάβαση στο Dashboard για επιλογή προορισμού επικόλλησης
+        val intent = Intent(this, DashboardActivity::class.java)
+        intent.flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        startActivity(intent)
+        finish()
+    }
+
+    private fun prepareBatchCut() {
+        val selectedFiles = currentFtpFiles.filter { it.isSelected }
         if (selectedFiles.isEmpty()) {
             Toast.makeText(this, "Δεν έχετε επιλέξει αρχεία για αποκοπή", Toast.LENGTH_SHORT).show()
             return
         }
 
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Μαζική Αποκοπή")
-            .setMessage("Θέλετε να μεταφέρετε (download & delete) ${selectedFiles.size} αρχεία στη συσκευή σας;")
-            .setPositiveButton("Ναι") { _, _ ->
-
-                // Δημιουργία ProgressDialog για να δείχνουμε την πρόοδο
-                val progressDialog = android.app.ProgressDialog(this).apply {
-                    setMessage("Προετοιμασία λήψης...")
-                    setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL)
-                    isIndeterminate = false
-                    max = selectedFiles.size
-                    progress = 0
-                    setCancelable(false)
-                    show()
-                }
-
-                Thread {
-                    var successCount = 0
-                    var failCount = 0
-
-                    // Ορίζουμε τον τοπικό φάκελο λήψης (π.χ. στον φάκελο Download της συσκευής)
-                    val downloadDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-
-                    for ((index, fileModel) in selectedFiles.withIndex()) {
-                        try {
-                            runOnUiThread {
-                                progressDialog.setMessage("Λήψη: ${fileModel.name} (${index + 1}/${selectedFiles.size})")
-                            }
-
-                            // --- ΒΗΜΑ 1: Download του αρχείου τοπικά ---
-                            val localFile = java.io.File(downloadDir, fileModel.name)
-                            val outputStream = java.io.FileOutputStream(localFile)
-
-                            // Χρησιμοποιούμε τη μέθοδο ανάκτησης/λήψης του FTP client σου
-                            val downloaded = ftpClient.retrieveFile(fileModel.path, outputStream)
-                            outputStream.close()
-
-                            if (downloaded) {
-                                // --- ΒΗΜΑ 2: Αν πέτυχε το download, διαγράφουμε το αρχείο από τον FTP ---
-                                val deleted = if (fileModel.isDirectory) {
-                                    ftpClient.removeDirectory(fileModel.path)
-                                } else {
-                                    ftpClient.deleteFile(fileModel.path)
-                                }
-
-                                if (deleted) {
-                                    successCount++
-                                } else {
-                                    failCount++
-                                }
-                            } else {
-                                failCount++
-                            }
-
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                            failCount++
-                        }
-
-                        // Ενημέρωση προόδου στο UI
-                        runOnUiThread {
-                            progressDialog.progress = index + 1
-                        }
-                    }
-
-                    // Όταν τελειώσουν όλα, κλείνουμε το dialog και ενημερώνουμε τον χρήστη
-                    runOnUiThread {
-                        progressDialog.dismiss()
-
-                        // Κλείνουμε το multi-select mode και κρύβουμε τα κουμπιά
-                        isMultiSelectMode = false
-                        if (::fileAdapter.isInitialized) {
-                            fileAdapter.isInSelectionMode = false
-                        }
-                        binding.batchActionsLayout.visibility = View.GONE
-
-                        Toast.makeText(
-                            this,
-                            "Ολοκληρώθηκε! Επιτυχίες: $successCount, Αποτυχίες: $failCount",
-                            Toast.LENGTH_LONG
-                        ).show()
-
-                        // Επαναφόρτωση λίστας FTP για να φύγουν τα διαγραμμένα αρχεία
-                        loadFtpFiles(currentFtpPath)
-                    }
-                }.start()
-            }
-            .setNegativeButton("Άκυρο", null)
-            .show()
-    }
-
-    // --- ΜΑΖΙΚΗ ΑΝΤΙΓΡΑΦΗ (Copy) ---
-    private fun prepareBatchCopy() {
-        val selected = getSelectedFiles()
-        if (selected.isEmpty()) {
-            Toast.makeText(this, "Δεν έχετε επιλέξει αρχεία", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        TransferManager.filesToMove = selected
-        TransferManager.isCut = false // Αντιγραφή
+        TransferManager.filesToMove = selectedFiles
+        TransferManager.isCut = true
         TransferManager.sourceIsFtp = true
         TransferManager.sourceIsSmb = false
         TransferManager.sourceIsSftp = false
 
-        Toast.makeText(this, "${selected.size} αρχεία επιλέχθηκαν για αντιγραφή", Toast.LENGTH_SHORT).show()
+        // Αποθήκευση στοιχείων σύνδεσης FTP για χρήση στην επικόλληση
+        TransferManager.ftpHost = binding.etHost.text.toString().trim()
+        TransferManager.ftpUser = binding.etUser.text.toString()
+        TransferManager.ftpPass = binding.etPass.text.toString()
 
-        isMultiSelectMode = false
-        fileAdapter.isInSelectionMode = false
-        currentFtpFiles.forEach { it.isSelected = false }
-        fileAdapter.notifyDataSetChanged()
+        Toast.makeText(this, "Επιλέχθηκαν ${selectedFiles.size} αρχεία για αποκοπή", Toast.LENGTH_SHORT).show()
 
-        updatePasteButtonVisibility()
+        // Μετάβαση στο Dashboard για επιλογή προορισμού επικόλλησης
+        val intent = Intent(this, DashboardActivity::class.java)
+        intent.flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        startActivity(intent)
+        finish()
     }
 
     private fun updateActionButtonsVisibility() {
-        // Εμφάνιση του κουμπιού μαζικής επιλογής μόνο αν η λίστα αρχείων δεν είναι άδεια
         if (currentFtpFiles.isNotEmpty()) {
             binding.btnMultiSelectToggle.visibility = View.VISIBLE
         } else {
             binding.btnMultiSelectToggle.visibility = View.GONE
-            // Αν αδειάσει η λίστα, κλείνουμε και το multi-select mode
             if (isMultiSelectMode) {
                 isMultiSelectMode = false
                 fileAdapter.isInSelectionMode = false

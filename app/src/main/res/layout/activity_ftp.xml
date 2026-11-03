@@ -185,7 +185,6 @@
     </ScrollView>
 
     <!-- ΟΡΙΖΟΝΤΙΟ CONTAINER ΓΙΑ ΤΑ ΚΟΥΜΠΙΑ ΚΑΤΩ ΔΕΞΙΑ -->
-    <!-- CONTAINER ΓΙΑ ΤΑ ΚΟΥΜΠΙΑ ΚΑΤΩ ΔΕΞΙΑ -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -202,7 +201,7 @@
             android:layout_marginEnd="8dp"
             android:contentDescription="Μαζική Επιλογή"
             android:src="@drawable/sort_24px"
-            app:backgroundTint="#0091EA"
+            app:backgroundTint="#D50000"
             app:tint="#FFFFFF"
             app:fabSize="mini"
             android:visibility="visible" />
@@ -215,7 +214,7 @@
             android:orientation="horizontal"
             android:visibility="gone">
 
-            <!-- Μαζική Διαγραφή (Χρησιμοποιούμε άλλο διαθέσιμο ή τοic_menu_delete που είναι public) -->
+            <!-- Μαζική Διαγραφή -->
             <com.google.android.material.floatingactionbutton.FloatingActionButton
                 android:id="@+id/btnBatchDelete"
                 android:layout_width="wrap_content"
@@ -239,7 +238,7 @@
                 app:tint="#FFFFFF"
                 app:fabSize="mini" />
 
-            <!-- Μαζική Αντιγραφή (Copy) - Χρησιμοποιούμε άλλο εικονίδιο αντί για ic_menu_copy -->
+            <!-- Μαζική Αντιγραφή (Copy) -->
             <com.google.android.material.floatingactionbutton.FloatingActionButton
                 android:id="@+id/btnBatchCopy"
                 android:layout_width="wrap_content"
@@ -252,17 +251,29 @@
                 app:fabSize="mini" />
         </LinearLayout>
 
-        <!-- 3. Υπάρχον κουμπί Upload / Download (Πάστα) -->
+        <!-- 3. Κουμπί Upload / Download (Πάστα) -->
         <com.google.android.material.floatingactionbutton.FloatingActionButton
             android:id="@+id/btnUpload"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
             android:contentDescription="Upload/Paste"
             android:src="@android:drawable/ic_menu_upload"
-            app:backgroundTint="#DD2C00"
+            app:backgroundTint="#D50000"
             app:tint="#FFFFFF"
             app:fabSize="mini"
             android:visibility="gone" />
+
+        <!-- 4. ΝΕΟ ΚΟΥΜΠΙ HOME (Τέρμα δεξιά) -->
+        <com.google.android.material.floatingactionbutton.FloatingActionButton
+            android:id="@+id/btnHome"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:contentDescription="Dashboard Home"
+            android:src="@drawable/home_24px"
+            app:backgroundTint="#D50000"
+            app:tint="#FFFFFF"
+            app:fabSize="mini" />
 
     </LinearLayout>
 

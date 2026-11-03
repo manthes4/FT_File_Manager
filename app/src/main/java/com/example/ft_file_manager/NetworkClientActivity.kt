@@ -271,10 +271,19 @@ class NetworkClientActivity : AppCompatActivity() {
     }
 
     private fun connectToSFTP(host: String, user: String, pass: String, port: Int) {
+        // ΚΑΘΑΡΙΣΜΟΣ HOST: Αν είναι της μορφής "Name (192.168.10.51)", κρατάμε μόνο την IP
+        var cleanHost = host.trim()
+        if (cleanHost.contains("(") && cleanHost.contains(")")) {
+            cleanHost = cleanHost.substringAfter("(").substringBefore(")").trim()
+        }
+
+        Log.d("SFTP_DEBUG", "=== START connectToSFTP ===")
+        Log.d("SFTP_DEBUG", "Host (Cleaned): $cleanHost, Port: $port, User: $user")
+
         // Αποθήκευση τελευταίας σύνδεσης
         val prefs = getSharedPreferences("network_prefs", Context.MODE_PRIVATE)
         prefs.edit().apply {
-            putString("sftp_last_host", host)
+            putString("sftp_last_host", cleanHost)
             putString("sftp_last_user", user)
             putString("sftp_last_pass", pass)
             putString("sftp_last_port", port.toString())
@@ -283,35 +292,124 @@ class NetworkClientActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch(Dispatchers.IO) {
-            val jsch = com.jcraft.jsch.JSch()
             try {
-                val session = jsch.getSession(user, host, port)
+                Log.d("SFTP_DEBUG", "Step 1: Συλλογή όλων των διαθέσιμων τοπικών IP (Router & Repeater subnets)")
+                val localAddresses = mutableListOf<java.net.InetAddress>()
+                try {
+                    val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+                    while (interfaces.hasMoreElements()) {
+                        val networkInterface = interfaces.nextElement()
+                        val addresses = networkInterface.inetAddresses
+                        while (addresses.hasMoreElements()) {
+                            val addr = addresses.nextElement()
+                            if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
+                                val hostAddr = addr.hostAddress ?: ""
+                                if (hostAddr.startsWith("192.168.") || hostAddr.startsWith("10.") || hostAddr.startsWith("172.")) {
+                                    localAddresses.add(addr)
+                                    Log.d("SFTP_DEBUG", "Εντοπίστηκε τοπική IP: $hostAddr")
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e("SFTP_DEBUG", "Σφάλμα ανεύρεσης τοπικών IP: ${e.message}")
+                }
+
+                val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+
+                // Συνάρτηση έξυπνης σύνδεσης με αυτόματη αντιστοίχιση Subnet
+                fun connectSocketWithRouting(socket: java.net.Socket, targetHost: String?, targetPort: Int) {
+                    if (targetHost == null) {
+                        socket.connect(java.net.InetSocketAddress(targetPort), 10000)
+                        return
+                    }
+
+                    val targetPrefix = targetHost.substringBeforeLast(".")
+                    val matchingLocal = localAddresses.find { it.hostAddress?.startsWith(targetPrefix) == true } ?: localAddresses.firstOrNull()
+
+                    if (matchingLocal != null) {
+                        try {
+                            socket.bind(java.net.InetSocketAddress(matchingLocal, 0))
+                            Log.d("SFTP_DEBUG", "Socket δεσμεύτηκε στην IP: ${matchingLocal.hostAddress} για στόχο $targetHost")
+                        } catch (e: Exception) {
+                            Log.e("SFTP_DEBUG", "Αποτυχία bindSocket στην IP ${matchingLocal.hostAddress}: ${e.message}")
+                        }
+                    }
+
+                    // Δέσμευση απευθείας στο Android Network object (API 23+) αν ταιριάζει
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                        try {
+                            val networks = connectivityManager.allNetworks
+                            for (network in networks) {
+                                val lp = connectivityManager.getLinkProperties(network)
+                                val hasMatchingIp = lp?.linkAddresses?.any { it.address.hostAddress == matchingLocal?.hostAddress } == true
+                                if (hasMatchingIp) {
+                                    network.bindSocket(socket)
+                                    Log.d("SFTP_DEBUG", "Socket bindSocket επιτυχές στο αντίστοιχo Network object!")
+                                    break
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.e("SFTP_DEBUG", "Σφάλμα bindSocket σε Network object: ${e.message}")
+                        }
+                    }
+
+                    socket.connect(java.net.InetSocketAddress(targetHost, targetPort), 10000)
+                }
+
+                // Custom SocketFactory για το JSch (SFTP)
+                val sftpSocketFactory = object : com.jcraft.jsch.SocketFactory {
+                    override fun createSocket(host: String, port: Int): java.net.Socket {
+                        val socket = java.net.Socket()
+                        connectSocketWithRouting(socket, host, port)
+                        return socket
+                    }
+
+                    override fun getInputStream(socket: java.net.Socket): java.io.InputStream {
+                        return socket.getInputStream()
+                    }
+
+                    override fun getOutputStream(socket: java.net.Socket): java.io.OutputStream {
+                        return socket.getOutputStream()
+                    }
+                }
+
+                val jsch = com.jcraft.jsch.JSch()
+                Log.d("SFTP_DEBUG", "Step 2: Δημιουργία Session με JSch και ανάθεση SocketFactory")
+                val session = jsch.getSession(user, cleanHost, port)
                 session.setPassword(pass)
+                session.setSocketFactory(sftpSocketFactory) // Εφαρμογή του custom factory
+
                 val config = java.util.Properties()
                 config["StrictHostKeyChecking"] = "no"
                 session.setConfig(config)
 
+                Log.d("SFTP_DEBUG", "Step 3: Κλήση session.connect()")
                 session.connect(10000)
+                Log.d("SFTP_DEBUG", "Step 3 SUCCESS: Η SFTP σύνδεση εγκαταστάθηκε.")
                 session.disconnect()
 
                 withContext(Dispatchers.Main) {
-                    // Αν πετύχει, δεν χρειάζεται hideLoading γιατί φεύγουμε από την Activity
                     val intent = Intent(this@NetworkClientActivity, NetworkFileActivity::class.java).apply {
                         putExtra("PROTOCOL", "SFTP")
-                        putExtra("HOST", host)
+                        putExtra("HOST", cleanHost)
                         putExtra("USER", user)
                         putExtra("PASS", pass)
                         putExtra("PORT", port)
                         putExtra("START_PATH", ".")
                     }
                     startActivity(intent)
-                    finish() // Κλείνουμε την Activity σύνδεσης
+                    finish()
                 }
             } catch (e: Exception) {
+                val fullTrace = Log.getStackTraceString(e)
+                Log.e("SFTP_DEBUG", "=== SFTP EXCEPTION CAUGHT ===")
+                Log.e("SFTP_DEBUG", fullTrace)
+
                 withContext(Dispatchers.Main) {
-                    // ΕΔΩ ΕΙΝΑΙ ΤΟ ΚΛΕΙΔΙ: Αποτυχία -> Εμφάνισε πάλι το UI
                     hideLoading()
-                    Toast.makeText(this@NetworkClientActivity, "SFTP Error: ${e.message}", Toast.LENGTH_LONG).show()
+                    val errorMsg = e.localizedMessage ?: e.javaClass.simpleName
+                    Toast.makeText(this@NetworkClientActivity, "SFTP Error: $errorMsg", Toast.LENGTH_LONG).show()
                 }
             }
         }

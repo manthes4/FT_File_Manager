@@ -237,14 +237,15 @@ class MainActivity : AppCompatActivity() {
                 R.id.action_copy -> {
                     val firstFile = selectedFiles.firstOrNull()?.path ?: ""
 
-                    // ΕΛΕΓΧΟΣ ΜΟΝΟ ΜΕ ΒΑΣΗ ΤΟ PATH
                     val isSmbSource = firstFile.startsWith("smb://")
                     val isSftpSource = firstFile.startsWith("sftp://")
 
+                    // --- ΠΡΟΣΘΕΣΕ ΑΥΤΕΣ ΤΙΣ ΓΡΑΜΜΕΣ ΓΙΑ ΑΣΦΑΛΕΙΑ ---
                     TransferManager.filesToMove = selectedFiles
                     TransferManager.isCut = false
                     TransferManager.sourceIsSmb = isSmbSource
                     TransferManager.sourceIsSftp = isSftpSource
+                    TransferManager.sourceIsFtp = false // <-- ΑΥΤΟ ΕΛΕΙΠΕ Η' ΜΠΟΡΕΙ ΝΑ ΕΜΕΝΕ TRUE
 
                     Log.d("TRANSFER_DEBUG", "Copy - SMB: $isSmbSource, SFTP: $isSftpSource, Path: $firstFile")
                     startBulkMove(selectedFiles, isCut = false)
@@ -255,20 +256,20 @@ class MainActivity : AppCompatActivity() {
                 R.id.action_cut -> {
                     val firstFile = selectedFiles.firstOrNull()?.path ?: ""
 
-                    // Αφαιρούμε το "|| protocol == ..." για να μην μπερδεύεται με την παλιά τιμή
                     val isSmbSource = firstFile.startsWith("smb://")
                     val isSftpSource = firstFile.startsWith("sftp://")
 
+                    // --- ΠΡΟΣΘΕΣΕ ΑΥΤΕΣ ΤΙΣ ΓΡΑΜΜΕΣ ΓΙΑ ΑΣΦΑΛΕΙΑ ---
                     TransferManager.filesToMove = selectedFiles
                     TransferManager.isCut = true
                     TransferManager.sourceIsSmb = isSmbSource
                     TransferManager.sourceIsSftp = isSftpSource
+                    TransferManager.sourceIsFtp = false // <-- ΑΥΤΟ ΕΛΕΙΠΕ Η' ΜΠΟΡΕΙ ΝΑ ΕΜΕΝΕ TRUE
 
                     Log.d("TRANSFER_DEBUG", "Cut - SMB: $isSmbSource, SFTP: $isSftpSource, Path: $firstFile")
 
                     startBulkMove(selectedFiles, isCut = true)
 
-                    // Εδώ ο κώδικας για το Intent (αφού δεν έχεις την helper goToDashboard)
                     val intent = Intent(this, DashboardActivity::class.java)
                     intent.flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                     startActivity(intent)
@@ -833,20 +834,14 @@ class MainActivity : AppCompatActivity() {
         Log.d("TRANSFER_DEBUG", "Files to move count: ${TransferManager.filesToMove.size}")
         Log.d("TRANSFER_DEBUG", "Protocol Flags -> SMB: ${TransferManager.sourceIsSmb}, SFTP: ${TransferManager.sourceIsSftp}, FTP: ${TransferManager.sourceIsFtp}")
 
-// 1. Έλεγχος Δικτύου (SMB, SFTP ή FTP)
-// 1. Έλεγχος Δικτύου (SMB, SFTP)
-        if (TransferManager.filesToMove.isNotEmpty() && (TransferManager.sourceIsSmb || TransferManager.sourceIsSftp)) {
+        // 1. Έλεγχος Δικτύου (SMB, SFTP ή FTP) -> Ενιαία ροή για όλα τα δίκτυα!
+        if (TransferManager.filesToMove.isNotEmpty() && (TransferManager.sourceIsSmb || TransferManager.sourceIsSftp || TransferManager.sourceIsFtp)) {
             Log.d("TRANSFER_DEBUG", "Redirecting to Network Download Flow")
             executeNetworkDownload()
             return
         }
 
-        // 2. Έλεγχος FTP -> Αν είμαστε σε FTP paste, δεν κάνουμε τοπικό mv εδώ!
-        if (TransferManager.filesToMove.isNotEmpty() && TransferManager.sourceIsFtp) {
-            Log.d("TRANSFER_DEBUG", "FTP paste detected in MainActivity. Bypassing local move.")
-            Toast.makeText(this, "Παρακαλώ κάντε επικόλληση μέσα από την οθόνη του FTP.", Toast.LENGTH_SHORT).show()
-            return
-        }
+        // (Αφαιρέθηκε ο περιορισμός/bypass του FTP που υπήρχε εδώ)
 
         // 2. Τοπική Επικόλληση
         val filesToProcess = TransferManager.filesToMove
@@ -986,6 +981,41 @@ class MainActivity : AppCompatActivity() {
                         }
 
                         if (isCut) smbSource.delete()
+
+                    } else if (TransferManager.sourceIsFtp) {
+                        // --- FTP DOWNLOAD ---
+                        val ftpClient = org.apache.commons.net.ftp.FTPClient()
+                        try {
+                            ftpClient.controlEncoding = "UTF-8"
+                            ftpClient.connect(TransferManager.ftpHost, 21)
+
+                            if (ftpClient.login(TransferManager.ftpUser, TransferManager.ftpPass)) {
+                                ftpClient.enterLocalPassiveMode()
+                                ftpClient.setFileType(org.apache.commons.net.ftp.FTP.BINARY_FILE_TYPE)
+
+                                java.io.FileOutputStream(localDest).use { outputStream ->
+                                    val success = ftpClient.retrieveFile(model.path, outputStream)
+                                    if (!success) {
+                                        throw Exception("Αποτυχία λήψης αρχείου FTP. Code: ${ftpClient.replyCode}")
+                                    }
+                                }
+
+                                if (isCut) {
+                                    if (model.isDirectory) {
+                                        ftpClient.removeDirectory(model.path)
+                                    } else {
+                                        ftpClient.deleteFile(model.path)
+                                    }
+                                }
+                                ftpClient.logout()
+                            } else {
+                                throw Exception("Αποτυχία σύνδεσης (Login) στον FTP server")
+                            }
+                        } finally {
+                            if (ftpClient.isConnected) {
+                                try { ftpClient.disconnect() } catch (e: Exception) { e.printStackTrace() }
+                            }
+                        }
                     }
                 }
 
